@@ -134,7 +134,7 @@ class CMEFedWatchMetadataTests(unittest.TestCase):
 class CMEBlockedTests(unittest.TestCase):
     """CME rejects automated clients; the error has to say what to use instead."""
 
-    def test_http_block_is_reported_with_the_kalshi_alternative(self) -> None:
+    def test_http_block_is_reported_with_both_working_alternatives(self) -> None:
         from digital_oracle.http import HttpClientError
         from digital_oracle.providers.base import ProviderError
 
@@ -146,8 +146,37 @@ class CMEBlockedTests(unittest.TestCase):
             CMEFedWatchProvider(http_client=BlockedClient()).get_probabilities()
         message = str(ctx.exception)
         self.assertIn("HTTP 403", message)
-        self.assertIn("KXFED", message)
+        # Both replacements, each as code that can be pasted and run.
+        self.assertIn("FedFundsFuturesProvider().get_fed_rate_path()", message)
+        self.assertIn('KalshiProvider().list_markets(KalshiMarketQuery(series_ticker="KXFED"))', message)
+        # The live smoke classifies this failure as GEO-BLOCKED from the wording.
+        self.assertIn("blocks automated clients", message)
         self.assertIsInstance(ctx.exception.__cause__, HttpClientError)
+
+    def test_the_named_alternatives_exist(self) -> None:
+        import digital_oracle
+
+        self.assertTrue(callable(digital_oracle.FedFundsFuturesProvider.get_fed_rate_path))
+        self.assertTrue(callable(digital_oracle.KalshiProvider.list_markets))
+        self.assertIn("series_ticker", digital_oracle.KalshiMarketQuery.__dataclass_fields__)
+        doc = CMEFedWatchProvider.__doc__ or ""
+        self.assertIn("FedFundsFuturesProvider", doc)
+        self.assertIn("KXFED", doc)
+
+    def test_network_failure_without_a_status_is_reported_the_same_way(self) -> None:
+        from digital_oracle.http import HttpClientError
+        from digital_oracle.providers.base import ProviderError
+
+        class DeadClient:
+            def get_json(self, url: str, *, params: Mapping[str, object] | None = None) -> Any:
+                raise HttpClientError("connection reset", status=None, url=url)
+
+        with self.assertRaises(ProviderError) as ctx:
+            CMEFedWatchProvider(http_client=DeadClient()).get_probabilities()
+        message = str(ctx.exception)
+        self.assertIn("no response", message)
+        self.assertIn("get_fed_rate_path()", message)
+        self.assertIn("KXFED", message)
 
 
 if __name__ == "__main__":

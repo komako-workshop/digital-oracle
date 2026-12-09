@@ -4,6 +4,8 @@
 
 **An Agent Skill that answers "what are the odds?" from market prices instead of opinions.**
 
+[![Tests (CI)](https://github.com/komako-workshop/digital-oracle/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/komako-workshop/digital-oracle/actions/workflows/ci.yml)
+[![Nightly Live Sources](https://github.com/komako-workshop/digital-oracle/actions/workflows/live-smoke.yml/badge.svg?branch=main)](https://github.com/komako-workshop/digital-oracle/actions/workflows/live-smoke.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Providers](https://img.shields.io/badge/data%20providers-24-orange.svg)](#provider-matrix)
@@ -12,7 +14,7 @@
 
 > Markets are efficient. Price contains all public information. Reading price = reading market consensus.
 
-Ask your agent *"Will the US enter a recession next year?"* and most will summarise the news. Digital Oracle makes it read what people have **paid** to believe: prediction-market contracts, the yield curve, futures positioning, options skew, insider filings, credit and volatility. It pulls 3+ independent signals in parallel, reasons through where they disagree, and returns a structured probability report with the full chain from price to conclusion.
+Ask your agent *"Will the US enter a recession next year?"* and most will summarise the news. Digital Oracle makes it read what people have **paid** to believe: prediction-market contracts, the yield curve, futures positioning, options skew, insider filings, credit and volatility. The agent picks the handful of markets that price the question most directly, fetches them in parallel, reasons through where they disagree, and returns a report with an implied probability, the dated evidence behind it and the conditions that would prove it wrong.
 
 Every number the model quotes is computed in code first: each signal arrives as a **signal card** with its value, data date, 7- and 30-day change and direction already worked out, so the model interprets figures instead of doing arithmetic on them.
 
@@ -55,10 +57,11 @@ Want the Python package and the `digital-oracle` command without an agent? See [
 
 - **Ten new keyless providers (14 → 24).** Credit spreads, breakevens and real yields (FRED), the VIX family and put/call ratios (Cboe), dollar-liquidity plumbing (NY Fed, Treasury cash and auctions), cross-exchange funding and 24x7 stock perps (Hyperliquid), stablecoin flows (DefiLlama), GPU rental prices (Vast.ai, Akash), China's own markets (ChinaMoney, Sina, Eastmoney), short-sale volume (FINRA) and the Fed path from fed funds futures. See the [provider matrix](#provider-matrix).
 - **More from the existing providers.** `CftcCotProvider.get_financial_positioning` reads the TFF report — asset managers vs leveraged funds in ES, NQ, ZN, ZT, DX, 6J, 6E, VX and BTC futures. `EdgarProvider.get_form4_trades` parses Form 4 XML into dollar amounts. `KalshiProvider.get_candlesticks` and `PolymarketProvider.get_price_history` give the 7- and 30-day trend of a probability, not just its level.
+- **A rewritten [`SKILL.md`](SKILL.md).** The step-by-step playbook is gone. The agent now routes by a 24-source signal atlas (what each source reads, when to reach for it, how fresh it is and how it misleads), weighs evidence by tier, hunts for divergences between markets, and ends every report with falsification triggers.
 - **[Signal cards](#signal-cards).** One deterministic record per signal: value, data date, staleness flag, 7d / 30d change, direction.
 - **[Preset topic snapshots](#preset-topic-snapshots).** `snapshot("recession")` gathers the right signals for eight common questions in one parallel call.
 - **[Python package & CLI](#python-package--cli).** `pip install .`, then `digital-oracle snapshot gold`.
-- **[Freshness-aware health check](#verify-it-yourself).** The live smoke now reports `STALE` when a feed answers but has quietly stopped updating; CI runs the offline suite on Python 3.10–3.13 and a nightly job runs the live check.
+- **[Freshness-aware health check](#verify-it-yourself).** The live smoke now reports `STALE` when a feed answers but has quietly stopped updating, and `UNREACHABLE` when a host never answers; CI runs the offline suite on Python 3.10–3.13 and a nightly job runs the live check and publishes a ledger.
 
 Everything from v1.1 still imports and behaves the same, and there is still no API key anywhere.
 
@@ -79,60 +82,49 @@ If a market is pricing the outcome, the skill can read the price.
 Abridged from a real run on 2026-12-09 — every figure was fetched live by the providers below. Yours will differ.
 
 ```markdown
-# US recession in 2027: Multi-Signal Synthesis
+# Will the US enter a recession in 2027?
 
-## Data Summary
+## Bottom line
+Markets put a **27–33% chance** on a US recession starting in 2027 (quoted: Kalshi 27%, Polymarket 32.5%)
+and almost none on 2026 (1.5%). Risk appetite is falling, but neither the curve nor credit says a
+downturn is close.
 
-### Layer 1: Prediction markets — direct pricing
-| Signal | Data | What it's saying |
-|--------|------|------------------|
-| Kalshi `KXRECSSNBER` "Recession in 2027?" | 27% (bid 26 / ask 28, 1.26M contracts traded) | Deepest book on the question: a real but minority risk |
-| Polymarket "US recession by end of 2027?" | 32.5% (69K USD volume) | Same direction, thin market — discount it |
-| Kalshi "Recession in 2026?" | 1.5% | Nobody is paying for an imminent downturn |
+## Evidence
+| Signal | Reading | As of | Fresh | Tier | What it prices |
+|--------|---------|-------|-------|------|----------------|
+| Kalshi `KXRECSSNBER` "Recession in 2027?" | 27% (bid 26 / ask 28), 1.26M contracts | 2026-12-09 | ✅ | 1 | The deepest book on the question: a real minority risk |
+| Polymarket "US recession by end of 2027?" | 32.5%, 7d −2.00pp, 30d +5.00pp | 2026-12-09 | ✅ thin (USD 68.8K) | 1 | Same direction; indicative only |
+| Kalshi "Recession in 2026?" | 1.5%, flat | 2026-12-09 | ✅ | 1 | Nobody is paying for an imminent downturn |
+| Fed funds futures, June 2027 | 4.67%, +78 bp vs EFFR 3.89% = 3.1 hikes priced | 2026-12-09 | ✅ | 1 | The rates market prices tightening, not rescue cuts |
+| High-yield OAS | 3.60%, 7d +0.09pp, rising | 2026-12-08 | ✅ | 1 | Credit is widening from a low base; not stressed |
+| 10Y − 2Y spread | 0.18pp, 30d −0.17pp, falling | 2026-12-08 | ✅ | 2 | Flattening, not inverted |
+| VIX / VIX3M | 0.957x, rising (VIX 21.83) | 2026-12-08 | ✅ | 2 | Still contango: more hedging, no panic |
+| S&P 500 futures, leveraged funds net | −248,360 contracts, 7d −15,923, falling | 2026-12-01 | ✅ weekly | 2 | Fast money adding shorts against asset managers at +931,356 |
+| Copper / gold ratio (x1000) | 1.48x, falling | 2026-12-09 | ✅ | 2 | The growth metal is losing to the fear metal |
+| Sahm rule | −0.03pp, flat | 2026-11-01 | ✅ monthly | 3 | The labour market has not triggered (threshold 0.50) |
 
-### Layer 2: Rates
-| Signal | Data | What it's saying |
-|--------|------|------------------|
-| 10Y − 2Y Treasury spread | +0.18 pp | Not inverted, but nearly flat: little growth premium |
-| 10Y − 3M Treasury spread | +0.64 pp | The classic recession signal is off |
-| 10Y real yield / breakeven | 2.88% / 2.13% | Restrictive real rates, anchored inflation expectations |
+## Key divergences
+- **Recession odds vs the Fed path.** A third of the prediction market sees a 2027 recession, yet futures
+  price three hikes by mid-2027. Both hold only if the feared recession is one the Fed causes: the market
+  is pricing an inflation fight, not a growth collapse that brings cuts. Futures are the far deeper
+  market, so the hikes are the anchor and the recession contracts are the tail.
+- **Risk assets vs credit.** Copper/gold, the VIX and leveraged-fund shorts all turned defensive in the
+  same month while high-yield spreads stayed near 3.60%. That is a positioning scare, not a credit event.
 
-### Layer 3: Risk appetite
-| Signal | Data | What it's saying |
-|--------|------|------------------|
-| VIX | 21.5, up from 15.4 over 60 sessions | Hedging demand is rising, not panicking |
-| Copper (60 sessions) | −12.1%; managed-money net long 35.1K → 18.3K contracts over four weekly reports | Speculators are cutting growth exposure fast |
-| High-yield bonds (HYG) | −1.7% | Credit is soft, not stressed |
-| CNN Fear & Greed | 29 "fear" (43 a week ago) | Sentiment deteriorated sharply in one week |
+## Falsification triggers
+| Watch | Now | Trigger | If it hits |
+|-------|-----|---------|------------|
+| High-yield OAS | 3.60% | above 5.00% | Credit confirms the slowdown: odds reprice well above 33% |
+| VIX / VIX3M | 0.957x | above 1.02x (backwardation) | Hedging has turned into acute stress |
+| Fed funds futures, June 2027 | 3.1 hikes priced | cuts priced instead | The fear has switched from inflation to growth |
+| Kalshi "Recession in 2027?" | 27% | below 15% | The call is too high: the tail is being unwound |
 
-## Analysis
-**Resonance:** copper positioning, VIX and sentiment all turned risk-off in the same month.
-**Key divergence:** risk assets are de-risking, but the curve is not inverted and credit is
-calm — the market is pricing a slowdown scare, not a credit event.
-**Time stratification:** short-term signals (VIX, sentiment) are stressed; the 12-month
-contracts sit near 27–33%; nothing priced for 2026 itself.
+## Gaps and caveats
+- Polymarket's 2027 contract has traded only USD 68.8K: indicative.
+- CFTC positioning is as of Tuesday 2026-12-01 and predates this week's moves.
 
-## Probability Estimates
-| Scenario | Probability | Basis |
-|----------|-------------|-------|
-| No recession through 2027 | ~70% | Kalshi 27%, un-inverted curve, calm credit |
-| Recession starts in 2027 | ~27–30% | Kalshi mid, corroborated by copper de-risking |
-| Recession already under way | <3% | 2026 contract at 1.5% |
-
-## Conclusion
-> Markets put roughly a 3-in-10 chance on a 2027 US recession: elevated, not the base case.
-
-### Signals to monitor
-| Signal | Current | Threshold | Meaning |
-|--------|---------|-----------|---------|
-| 10Y − 3M spread | +0.64 pp | below 0 | Curve inverts → recession odds reprice higher |
-| Kalshi 2027 recession | 27% | above 40% | Minority view becomes contested |
-| HYG | −1.7% (60d) | below −5% | Credit joins the risk-off move |
-
-*Data sources: Kalshi, Polymarket, US Treasury, Yahoo Finance, CFTC COT, CNN Fear & Greed*
+*Sources: Kalshi, Polymarket, CBOT fed funds futures, FRED, Cboe, CFTC, Yahoo Finance. Fetched 2026-12-09.*
 ```
-
-The full report template (risk factors, confidence by horizon, contradiction analysis) is in [SKILL.md](SKILL.md).
 
 ## Signal cards
 
@@ -242,6 +234,7 @@ digital-oracle snapshot ai_bubble --prompt     # card lines only, for a model pr
 digital-oracle smoke                           # live health check of every source
 digital-oracle smoke --only fred --only cboe   # just these providers
 digital-oracle smoke --strict --json           # exit 1 on any unexpected non-PASS; JSON on stdout, table on stderr
+digital-oracle smoke --strict --allow-blocked --jobs 4 --check-timeout 45 --summary ledger.md   # the nightly CI form
 digital-oracle smoke --list                    # provider names accepted by --only
 ```
 
@@ -284,12 +277,14 @@ API details: [references/providers.md](references/providers.md) · Symbols: [ref
 
 ## How it works
 
-1. **Understand the question** — core variable, time window, and whether real money trades on it.
-2. **Select signals** — at least three independent categories from a menu keyed to the question type.
-3. **Route** — drop signals that are irrelevant, mismatched in horizon, or redundant.
-4. **Fetch in parallel** — one `gather()` call, or one `snapshot(topic)` when a preset fits; a failed source never sinks the others.
-5. **Reason through contradictions** — when markets disagree, find out why both can be right. No majority voting.
-6. **Report** — layered signal tables → analysis → probability scenarios → signals to watch.
+There is no fixed playbook. [`SKILL.md`](SKILL.md) gives the agent a signal atlas and a few hard rules, and trusts it to route:
+
+1. **Frame the question** — the variable, the horizon, and whether real money trades on it.
+2. **Route by the atlas** — one row per source: what real-money signal it reads, when to reach for it, how fresh it is and how it misleads. The agent picks the 4–8 that price the question most directly; a single stock, an A-share and a macro call get different mixes. Preset topics are an optional shortcut, never a required first step.
+3. **Fetch as signal cards** — in parallel through `gather()`; a failed source never sinks the others, and every number arrives computed in code with its data date.
+4. **Weigh by evidence tier** — money on the line, then structure and positioning, then slow baselines. News and web text verify facts; they are never evidence of probability.
+5. **Find the divergence** — where two markets price the same thing differently, and why both can be right. No majority voting.
+6. **Report** — bottom line with an implied probability or range → evidence table with dates and freshness → key divergences → falsification triggers → gaps.
 
 ```python
 from digital_oracle import (
@@ -322,7 +317,7 @@ Nothing has to be installed to run this — save it inside the repository, or ru
 python3 -m unittest discover -s tests      # 1,200+ offline tests, no network, a few seconds
 digital-oracle smoke                       # every provider method against the real upstream
 python3 scripts/live_smoke.py              # the same check from a checkout, nothing installed
-python3 scripts/regression_runner.py all   # 11 end-to-end questions, 95 live calls
+python3 scripts/regression_runner.py all   # 15 end-to-end questions, 130 live calls
 ```
 
 The live smoke tells you in one run which sources work from *your* network. Run it first if the agent seems stuck. Each check ends in one status:
@@ -334,21 +329,24 @@ The live smoke tells you in one run which sources work from *your* network. Run 
 | `SCHEMA-DRIFT` | The upstream answered, but the payload no longer parses or is hollow ("200 OK with every price empty") |
 | `RATE-LIMITED` | HTTP 429, or an explicit throttle or CAPTCHA page |
 | `GEO-BLOCKED` | HTTP 401 / 403 / 451, or an upstream that refuses automated clients |
-| `FAIL` | Anything else: timeout, DNS, 5xx, an unexpected exception |
+| `UNREACHABLE` | No HTTP answer at all: timeout, connection reset, DNS. From a datacenter address this is usually a silent block; from your own network it means the host is down |
+| `FAIL` | Anything else: HTTP 404 or 5xx, an unexpected exception |
 | `SKIPPED` | The optional dependency (`yfinance`) is not installed |
 
 `--strict` exits 1 when any check is not `PASS` or `SKIPPED`. The one exception is `cme_fedwatch`, which is expected to be `GEO-BLOCKED` and is probed only so that a change is noticed. In the 2026-12-09 run from a US residential network every check passed apart from that expected block.
 
-Two GitHub Actions workflows keep this honest:
+`GEO-BLOCKED`, `RATE-LIMITED` and `UNREACHABLE` describe the network the smoke ran from, not the code. Add `--allow-blocked` and they no longer fail a `--strict` run, while `STALE`, `SCHEMA-DRIFT` and `FAIL` still do, and so does a run in which fewer than half the checks pass. `--jobs N` runs providers side by side, `--check-timeout SECONDS` abandons a check that hangs, and `--summary FILE` writes the whole run as a Markdown ledger. A check that needs an earlier one (an order book needs a market from the listing) takes that check's status when it did not pass, so one blocked listing is not followed by a row of false alarms.
 
-- [`ci.yml`](.github/workflows/ci.yml) — on every push and pull request: byte-compile, the offline suite and a `pip install .` check on Python 3.10, 3.11, 3.12 and 3.13. No network, no secrets.
-- [`live-smoke.yml`](.github/workflows/live-smoke.yml) — nightly and on demand: `digital-oracle smoke --strict --json`, with the full report uploaded as an artifact whether or not it passed. GitHub-hosted runners sit on datacenter addresses, so Polymarket, Kalshi, ChinaMoney or Yahoo can report `GEO-BLOCKED` or `RATE-LIMITED` there while working from a home connection; read a red nightly run as "check the artifact", not as "the provider is broken".
+Two GitHub Actions workflows keep this honest; their badges are at the top of this page:
+
+- [`ci.yml`](.github/workflows/ci.yml) (**Tests (CI)**) — on every push and pull request: byte-compile, the offline suite and a `pip install .` check on Python 3.10, 3.11, 3.12 and 3.13. No network, no secrets.
+- [`live-smoke.yml`](.github/workflows/live-smoke.yml) (**Nightly Live Sources**) — nightly and on demand: `digital-oracle smoke --strict --allow-blocked`, with the ledger in the job summary and the full report uploaded as an artifact. It turns red only for `STALE`, `SCHEMA-DRIFT` or `FAIL`. GitHub-hosted runners sit on datacenter addresses: on the first run there (2026-12-09) 83 of 99 checks passed, and the only casualty was FRED, whose chart CSV never answers a datacenter address — reported as `UNREACHABLE` and tolerated, since the same checks pass from a home connection.
 
 ## Project layout
 
 ```
 digital-oracle/
-├── SKILL.md              # the skill: methodology, signal menus, report template
+├── SKILL.md              # the skill: evidence tiers, 24-source signal atlas, report contract
 ├── pyproject.toml        # pip install . → the `digital-oracle` command; one optional extra
 ├── digital_oracle/       # Python package (import from the repo root, or pip install)
 │   ├── providers/        # one module per data source

@@ -192,25 +192,27 @@ class FiscalDataProvider(SignalProvider):
             "sort": "-record_date",
             "page[size]": rows,
         }
-        payload = self.cache.get_or_call(
-            ("tga", rows),
-            FISCAL_TTL_SECONDS,
-            lambda: self.http_client.get_json(DTS_CASH_BALANCE_URL, params=params),
-        )
-        if not isinstance(payload, Mapping) or not isinstance(payload.get("data"), list):
-            raise ProviderParseError("expected Daily Treasury Statement payload.data to be a list")
-        observations: list[Observation] = []
-        for raw in payload["data"]:
-            if not isinstance(raw, Mapping):
-                continue
-            day = parse_iso_date(raw.get("record_date"))
-            millions = _coerce_float(raw.get("open_today_bal"))
-            if day is None or millions is None:
-                continue
-            observations.append(Observation(day.isoformat(), millions * 1_000_000.0))
-        if not observations:
-            raise ProviderParseError("Daily Treasury Statement carries no TGA closing balance")
-        return TgaBalance(observations=sorted_observations(observations))
+
+        def fetch() -> TgaBalance:
+            # Parsed inside the cached call: an error body or a statement with
+            # no closing balance raises here and is never cached for the TTL.
+            payload = self.http_client.get_json(DTS_CASH_BALANCE_URL, params=params)
+            if not isinstance(payload, Mapping) or not isinstance(payload.get("data"), list):
+                raise ProviderParseError("expected Daily Treasury Statement payload.data to be a list")
+            observations: list[Observation] = []
+            for raw in payload["data"]:
+                if not isinstance(raw, Mapping):
+                    continue
+                day = parse_iso_date(raw.get("record_date"))
+                millions = _coerce_float(raw.get("open_today_bal"))
+                if day is None or millions is None:
+                    continue
+                observations.append(Observation(day.isoformat(), millions * 1_000_000.0))
+            if not observations:
+                raise ProviderParseError("Daily Treasury Statement carries no TGA closing balance")
+            return TgaBalance(observations=sorted_observations(observations))
+
+        return self.cache.get_or_call(("tga", rows), FISCAL_TTL_SECONDS, fetch)
 
     def list_auctions(
         self,
@@ -228,29 +230,35 @@ class FiscalDataProvider(SignalProvider):
         counts as a 10-Year auction.
         """
         window = max(7, min(days, 730))
-        payload = self.cache.get_or_call(
-            ("auctions", window),
-            FISCAL_TTL_SECONDS,
-            lambda: self.http_client.get_json(
+
+        def fetch() -> tuple[TreasuryAuction, ...]:
+            # Parsed inside the cached call: an error body, or a list in which
+            # no record is an auction, raises here and is never cached.
+            payload = self.http_client.get_json(
                 TREASURYDIRECT_AUCTIONED_URL, params={"format": "json", "days": window}
-            ),
-        )
-        if not isinstance(payload, list):
-            raise ProviderParseError("expected TreasuryDirect auctioned payload to be a list")
+            )
+            if not isinstance(payload, list):
+                raise ProviderParseError("expected TreasuryDirect auctioned payload to be a list")
+            parsed = [
+                auction
+                for auction in (_parse_auction(raw) for raw in payload if isinstance(raw, Mapping))
+                if auction is not None
+            ]
+            if payload and not parsed:
+                raise ProviderParseError(
+                    f"none of the {len(payload)} TreasuryDirect records carries an auction date"
+                )
+            return tuple(parsed)
+
+        # Validate the arguments before spending a request on them.
         wanted_kinds = {kind.strip().lower() for kind in kinds}
         wanted_term = normalize_term(term) if term else None
-        auctions: list[TreasuryAuction] = []
-        for raw in payload:
-            if not isinstance(raw, Mapping):
-                continue
-            auction = _parse_auction(raw)
-            if auction is None:
-                continue
-            if wanted_kinds and auction.kind.lower() not in wanted_kinds:
-                continue
-            if wanted_term and auction.original_term != wanted_term:
-                continue
-            auctions.append(auction)
+        auctions = [
+            auction
+            for auction in self.cache.get_or_call(("auctions", window), FISCAL_TTL_SECONDS, fetch)
+            if (not wanted_kinds or auction.kind.lower() in wanted_kinds)
+            and (not wanted_term or auction.original_term == wanted_term)
+        ]
         auctions.sort(key=lambda auction: auction.auction_date, reverse=True)
         return auctions[:limit] if limit else auctions
 

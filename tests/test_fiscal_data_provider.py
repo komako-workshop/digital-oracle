@@ -207,6 +207,26 @@ class TgaBalanceTests(unittest.TestCase):
         with self.assertRaises(HttpClientError):
             provider.get_tga_balance()
 
+    def test_bad_answers_are_not_cached(self) -> None:
+        """An error body or a hollow statement must not be replayed for the 30-minute TTL."""
+        cases = ({}, {"data": []}, {"data": [tga_row("2026-12-08", "null")]},
+                 {"error": "Invalid Query Param", "message": "Invalid query parameter 'filter'"})
+        for bad in cases:
+            with self.subTest(bad=bad):
+                client = FakeJsonClient({DTS_CASH_BALANCE_URL: bad})
+                provider = FiscalDataProvider(client, cache=TTLCache())
+                with self.assertRaises(ProviderParseError):
+                    provider.get_tga_balance()
+                self.assertEqual(provider.cache.stats()["entries"], 0)
+
+                client.answers[DTS_CASH_BALANCE_URL] = TGA_PAYLOAD
+                good = provider.get_tga_balance()
+                self.assertEqual(good.as_of, max(row["record_date"] for row in TGA_PAYLOAD["data"]))
+                self.assertEqual(len(client.calls), 2)
+                # The parsed balance is what gets cached.
+                self.assertIs(provider.get_tga_balance(), good)
+                self.assertEqual(len(client.calls), 2)
+
 
 class NormalizeTermTests(unittest.TestCase):
     def test_accepted_spellings(self) -> None:
@@ -336,10 +356,40 @@ class ListAuctionsTests(unittest.TestCase):
                 with self.assertRaises(ProviderParseError):
                     provider.list_auctions()
 
+    def test_bad_answers_are_not_cached(self) -> None:
+        """An error body, or a list with no auction in it, is retried instead of cached."""
+        for bad in ({"error": "bad request"}, None, [{"cusip": "91282CAA1"}], ["<html>"]):
+            with self.subTest(bad=bad):
+                client = FakeJsonClient({TREASURYDIRECT_AUCTIONED_URL: bad})
+                provider = FiscalDataProvider(client, cache=TTLCache())
+                with self.assertRaises(ProviderParseError):
+                    provider.list_auctions()
+                self.assertEqual(provider.cache.stats()["entries"], 0)
+
+                client.answers[TREASURYDIRECT_AUCTIONED_URL] = AUCTIONS_PAYLOAD
+                self.assertTrue(provider.list_auctions())
+                self.assertEqual(provider.get_auction_demand("10Y").term, "10-Year")
+                self.assertEqual(len(client.calls), 2)
+
+    def test_an_empty_window_is_a_valid_answer(self) -> None:
+        provider, client = auction_provider([])
+        self.assertEqual(provider.list_auctions(), [])
+        self.assertEqual(provider.list_auctions(term="10Y"), [])
+        self.assertEqual(len(client.calls), 1)
+
+    def test_filtering_one_call_does_not_narrow_the_cached_list(self) -> None:
+        provider, client = auction_provider()
+        ten_year = provider.list_auctions(term="10Y", limit=1)
+        ten_year.clear()
+        everything = provider.list_auctions(kinds=())
+        self.assertGreater(len(everything), len(provider.list_auctions(term="10Y")))
+        self.assertEqual(len(client.calls), 1)
+
     def test_invalid_term_raises_value_error(self) -> None:
-        provider, _ = auction_provider()
+        provider, client = auction_provider()
         with self.assertRaises(ValueError):
             provider.list_auctions(term="ten years")
+        self.assertEqual(client.calls, [], "a bad argument must not cost a request")
 
     def test_one_fetch_serves_every_term(self) -> None:
         client = FakeJsonClient({TREASURYDIRECT_AUCTIONED_URL: AUCTIONS_PAYLOAD})

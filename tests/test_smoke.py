@@ -11,8 +11,12 @@ import argparse
 import contextlib
 import io
 import json
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 import unittest
 from datetime import date
 from pathlib import Path
@@ -34,6 +38,7 @@ from digital_oracle.smoke import (
     SCHEMA_DRIFT,
     SKIPPED,
     STALE,
+    UNREACHABLE,
     Check,
     Fresh,
     Hollow,
@@ -205,11 +210,70 @@ class ClassifyTests(unittest.TestCase):
 
     def test_everything_else_fails(self) -> None:
         for exc in (
-            http_error(500), http_error(404), TimeoutError("timed out"), URLError("dns"), ValueError("bad"),
-            KeyError("field"), RuntimeError("boom"), ProviderError("upstream broke"),
+            http_error(500), http_error(404), ValueError("bad"), KeyError("field"), RuntimeError("boom"),
+            ProviderError("upstream broke"), HttpClientError("invalid json payload: https://x", url="u"),
+            HttpClientError("request failed (HTTP 502 Bad Gateway): https://x", status=502, url="u"),
+            FileNotFoundError("no such file"),
         ):
             with self.subTest(exc=type(exc).__name__):
                 self.assertEqual(classify(exc), FAIL)
+
+    def test_no_http_answer_at_all_is_unreachable(self) -> None:
+        """Timeouts, resets and DNS failures say where the smoke ran, not what broke."""
+        fred = HttpClientError(
+            "request failed (TimeoutError: The read operation timed out): "
+            "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10",
+            url="u",
+        )  # verbatim from the first GitHub-hosted run
+        for exc in (
+            fred, TimeoutError("timed out"), URLError("dns"), ConnectionResetError("reset by peer"),
+            ConnectionRefusedError("refused"), socket.gaierror("Name or service not known"),
+            smoke.CheckTimeout("no result after 45s"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertEqual(classify(exc), UNREACHABLE)
+
+    def test_unreachable_is_found_through_the_exception_chain(self) -> None:
+        try:
+            try:
+                raise TimeoutError("The read operation timed out")
+            except TimeoutError as inner:
+                raise ProviderError("FRED did not answer") from inner
+        except ProviderError as outer:
+            self.assertEqual(classify(outer), UNREACHABLE)
+
+    def test_an_http_status_always_wins_over_unreachable(self) -> None:
+        for code, expected in ((403, GEO_BLOCKED), (429, RATE_LIMITED), (500, FAIL)):
+            try:
+                try:
+                    raise http_error(code)
+                except HTTPError as inner:
+                    raise TimeoutError("timed out while retrying") from inner
+            except TimeoutError as outer:
+                with self.subTest(code=code):
+                    self.assertEqual(classify(outer), expected)
+
+    def test_upstream_unavailable_carries_its_own_status(self) -> None:
+        for status in (UNREACHABLE, GEO_BLOCKED, RATE_LIMITED):
+            self.assertEqual(classify(smoke.UpstreamUnavailable("starved", status)), status)
+
+    def test_network_status_of_error_text(self) -> None:
+        cases = {
+            "HttpClientError: request failed (TimeoutError: The read operation timed out): https://fred": UNREACHABLE,
+            "TimeoutError: signal did not finish in 75s": UNREACHABLE,
+            "HttpClientError: request failed (URLError: [Errno -2] Name or service not known): https://x": UNREACHABLE,
+            "HttpClientError: request failed (HTTP 403 Forbidden): https://x": GEO_BLOCKED,
+            "ProviderError: CME blocks automated clients": GEO_BLOCKED,
+            "HttpClientError: request failed (HTTP 429 Too Many Requests): https://x": RATE_LIMITED,
+            "RuntimeError: CAPTCHA page returned": RATE_LIMITED,
+            "HttpClientError: request failed (HTTP 500 Internal Server Error): https://x": None,
+            "HttpClientError: request failed (HTTP 404 Not Found): https://x": None,
+            "ProviderParseError: expected a list": None,
+            "KeyError: 'observations'": None,
+        }
+        for message, expected in cases.items():
+            with self.subTest(message=message):
+                self.assertEqual(smoke.network_status_of(message), expected)
 
     def test_status_is_found_through_the_exception_chain(self) -> None:
         try:
@@ -345,7 +409,8 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual((rows[1]["passed"], rows[1]["checks"]), (1, 1))
 
     def test_provider_status_is_its_worst_check(self) -> None:
-        ranked = [FAIL, SCHEMA_DRIFT, GEO_BLOCKED, RATE_LIMITED, STALE, SKIPPED, PASS]
+        # What breaks the code or the feed outranks what only describes the network.
+        ranked = [FAIL, SCHEMA_DRIFT, STALE, GEO_BLOCKED, UNREACHABLE, RATE_LIMITED, SKIPPED, PASS]
         self.assertEqual(smoke.SEVERITY, ranked)
         for index, worse in enumerate(ranked):
             for better in ranked[index:]:
@@ -527,7 +592,12 @@ class RunExitCodeTests(unittest.TestCase):
         self.assertIn("Totals:", stderr.getvalue())
         self.assertNotIn("Provider summary", output)
         payload = json.loads(output)  # stdout is the JSON document alone
-        self.assertEqual(list(payload), ["providers", "checks"])
+        self.assertEqual(list(payload), ["providers", "checks", "verdict"])
+        self.assertEqual(
+            payload["verdict"],
+            {"healthy": False, "allow_blocked": False, "passed": 3, "ran": 4, "starved": False,
+             "failing": ["nyfed.get_reverse_repo"], "tolerated": [], "totals": {"PASS": 3, "STALE": 1}},
+        )
         self.assertEqual([row["provider"] for row in payload["providers"]], ["fred", "cboe", "nyfed"])
         self.assertEqual(payload["providers"][2]["status"], STALE)
         self.assertEqual(len(payload["checks"]), 4)
@@ -548,8 +618,402 @@ class RunExitCodeTests(unittest.TestCase):
     def test_arguments(self) -> None:
         defaults = smoke_args()
         self.assertEqual((defaults.only, defaults.json, defaults.strict, defaults.list), ([], False, False, False))
+        self.assertEqual(
+            (defaults.allow_blocked, defaults.jobs, defaults.check_timeout, defaults.summary), (False, 1, None, None)
+        )
+        nightly = smoke_args("--strict", "--allow-blocked", "--jobs", "4", "--check-timeout", "45", "--summary", "l.md")
+        self.assertEqual(
+            (nightly.allow_blocked, nightly.jobs, nightly.check_timeout, nightly.summary), (True, 4, 45.0, "l.md")
+        )
         parsed = smoke_args("--only", "a", "--only", "b", "--json", "--strict", "--list")
         self.assertEqual((parsed.only, parsed.json, parsed.strict, parsed.list), (["a", "b"], True, True, True))
+
+
+def unreachable() -> HttpClientError:
+    return HttpClientError("request failed (TimeoutError: The read operation timed out): https://x", url="u")
+
+
+class PrerequisiteTests(unittest.TestCase):
+    """A check that reuses an earlier check's result must not invent a schema fault."""
+
+    def chain(self, first) -> list[Outcome]:
+        state: dict[str, str] = {}
+
+        def listing() -> str:
+            first()
+            state["slug"] = "us-recession"
+            return "5 events"
+
+        def dependent() -> str:
+            return f"event {smoke.need_from(state, 'slug', 'list_events', 'no slug from list_events')}"
+
+        return run_pinned([Check("pm", "list_events", listing), Check("pm", "get_event", dependent)])
+
+    def test_dependent_check_takes_the_status_of_a_listing_that_did_not_pass(self) -> None:
+        cases = {GEO_BLOCKED: http_error(403), RATE_LIMITED: http_error(429), UNREACHABLE: unreachable(),
+                 SKIPPED: ImportError("yfinance"), FAIL: RuntimeError("boom"), SCHEMA_DRIFT: Hollow("empty")}
+        for status, exc in cases.items():
+            with self.subTest(status=status):
+                listing, dependent = self.chain(raising(exc))
+                self.assertEqual(listing.status, status)
+                self.assertEqual(dependent.status, status)
+                self.assertEqual(dependent.detail, f"not run: needs list_events, which was {status}")
+
+    def test_dependent_check_runs_when_the_listing_passed(self) -> None:
+        listing, dependent = self.chain(lambda: None)
+        self.assertEqual((listing.status, dependent.status), (PASS, PASS))
+        self.assertEqual(dependent.detail, "event us-recession")
+
+    def test_listing_that_passed_but_left_nothing_is_schema_drift(self) -> None:
+        outcomes = run_pinned([
+            Check("pm", "list_events", returning("5 events")),
+            Check("pm", "get_event", lambda: smoke.need_from({}, "slug", "list_events", "no slug from list_events")),
+        ])
+        self.assertEqual(outcomes[1].status, SCHEMA_DRIFT)
+        self.assertEqual(outcomes[1].detail, "Hollow: no slug from list_events")
+
+    def test_prerequisites_do_not_leak_across_providers(self) -> None:
+        outcomes = run_pinned([
+            Check("kalshi", "list_events", raising(http_error(403))),
+            Check("pm", "get_event", lambda: smoke.need_from({}, "slug", "list_events", "no slug")),
+        ])
+        self.assertEqual(outcomes[1].status, SCHEMA_DRIFT)
+
+    def test_real_checks_declare_their_prerequisites(self) -> None:
+        """Offline: every dependent check in the real list names a check of its own provider."""
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("offline")):
+            checks = smoke.build_checks()
+        methods = {(check.provider, check.method) for check in checks}
+        dependent = {"polymarket": ("get_event", "get_order_book"), "yfinance": ("get_chain",),
+                     "kalshi": ("get_market", "get_event", "get_order_book", "get_candlesticks")}
+        origins = {"polymarket": "list_events", "kalshi": "list_markets", "yfinance": "get_expirations"}
+        for provider, names in dependent.items():
+            self.assertIn((provider, origins[provider]), methods)
+            for name in names:
+                check = next(c for c in checks if (c.provider, c.method) == (provider, name))
+                with self.subTest(check=f"{provider}.{name}"), self.assertRaises(smoke.MissingPrerequisite) as caught:
+                    check.run()  # nothing listed yet, so it must refuse before any request
+                self.assertEqual(caught.exception.origin, origins[provider])
+
+
+class UnreachableEndpointTests(unittest.TestCase):
+    def test_an_endpoint_that_timed_out_is_not_probed_again(self) -> None:
+        calls: list[str] = []
+
+        def series(name: str, exc: BaseException | None = None):
+            def run() -> str:
+                calls.append(name)
+                if exc is not None:
+                    raise exc
+                return f"{name} ok"
+
+            return run
+
+        outcomes = run_pinned([
+            Check("fred", "get_series(DGS10)", series("DGS10", unreachable())),
+            Check("fred", "get_series(SOFR)", series("SOFR")),
+            Check("fred", "get_series(NFCI)", series("NFCI")),
+            Check("fred", "list_series", series("catalogue")),
+            Check("cboe", "get_series(VIX)", series("VIX")),
+        ])
+        self.assertEqual([o.status for o in outcomes], [UNREACHABLE, UNREACHABLE, UNREACHABLE, PASS, PASS])
+        self.assertEqual(calls, ["DGS10", "catalogue", "VIX"], "one timeout per endpoint is enough")
+        self.assertEqual(outcomes[1].detail, "not run: get_series(DGS10) got no answer from the same endpoint")
+        self.assertLess(outcomes[1].seconds, 0.5)
+
+    def test_other_failures_do_not_short_circuit_the_endpoint(self) -> None:
+        for exc in (http_error(403), http_error(500), Hollow("empty"), http_error(429)):
+            with self.subTest(exc=type(exc).__name__):
+                outcomes = run_pinned([
+                    Check("fred", "get_series(DGS10)", raising(exc)),
+                    Check("fred", "get_series(SOFR)", returning("ok")),
+                ])
+                self.assertEqual(outcomes[1].status, PASS)
+
+    def test_check_timeout_abandons_a_hung_check(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+        started = time.monotonic()
+        with mock.patch.object(smoke, "judge", lambda result: REAL_JUDGE(result, today=TODAY)):
+            outcomes = smoke.run_checks(
+                [Check("fred", "get_series(DGS10)", lambda: release.wait(30) and "late"),
+                 Check("cboe", "get_index_history", returning("VIX 18"))],
+                quiet=True, check_timeout=0.2,
+            )
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual([o.status for o in outcomes], [UNREACHABLE, PASS])
+        self.assertIn("CheckTimeout: no result after 0.2s", outcomes[0].detail)
+
+    def test_check_timeout_leaves_fast_checks_and_their_errors_alone(self) -> None:
+        with mock.patch.object(smoke, "judge", lambda result: REAL_JUDGE(result, today=TODAY)):
+            outcomes = smoke.run_checks(
+                [Check("a", "ok", returning(Fresh("v", "2026-12-08", 5))), Check("a", "blocked", raising(http_error(403))),
+                 Check("a", "hollow", raising(Hollow("no rows")))],
+                quiet=True, check_timeout=30,
+            )
+        self.assertEqual([o.status for o in outcomes], [PASS, GEO_BLOCKED, SCHEMA_DRIFT])
+        self.assertEqual(outcomes[0].as_of, "2026-12-08")
+
+
+class ParallelRunTests(unittest.TestCase):
+    def test_outcomes_keep_the_order_of_the_checks(self) -> None:
+        checks = [Check(provider, f"m{index}", returning(f"{provider}{index}"))
+                  for index in range(4) for provider in ("alpha", "beta", "gamma")]
+        sequential = [(o.provider, o.method, o.status, o.detail) for o in run_pinned(checks)]
+        with mock.patch.object(smoke, "judge", lambda result: REAL_JUDGE(result, today=TODAY)):
+            parallel = smoke.run_checks(checks, quiet=True, jobs=3)
+        self.assertEqual([(o.provider, o.method, o.status, o.detail) for o in parallel], sequential)
+
+    def test_providers_run_side_by_side_but_each_provider_in_order(self) -> None:
+        order: dict[str, list[int]] = {"alpha": [], "beta": []}
+        threads: dict[str, set[str]] = {"alpha": set(), "beta": set()}
+
+        def step(provider: str, index: int):
+            def run() -> str:
+                time.sleep(0.15)
+                order[provider].append(index)
+                threads[provider].add(threading.current_thread().name)
+                return "ok"
+
+            return run
+
+        checks = [Check(provider, f"m{index}", step(provider, index))
+                  for index in range(3) for provider in ("alpha", "beta")]
+        started = time.monotonic()
+        outcomes = smoke.run_checks(checks, quiet=True, jobs=2)
+        elapsed = time.monotonic() - started
+        self.assertEqual(order, {"alpha": [0, 1, 2], "beta": [0, 1, 2]})
+        self.assertEqual({len(names) for names in threads.values()}, {1}, "one thread per provider")
+        self.assertLess(elapsed, 0.8, "six 0.15 s checks on two threads take about 0.45 s, not 0.9 s")
+        self.assertEqual(len(outcomes), 6)
+
+    def test_prerequisites_and_endpoint_memory_work_across_threads(self) -> None:
+        state: dict[str, str] = {}
+        checks = [
+            Check("pm", "list_events", raising(http_error(403))),
+            Check("fred", "get_series(A)", raising(unreachable())),
+            Check("pm", "get_event", lambda: smoke.need_from(state, "slug", "list_events", "no slug")),
+            Check("fred", "get_series(B)", raising(AssertionError("must not run"))),
+        ]
+        with mock.patch.object(smoke, "judge", lambda result: REAL_JUDGE(result, today=TODAY)):
+            outcomes = smoke.run_checks(checks, quiet=True, jobs=4)
+        self.assertEqual([o.status for o in outcomes], [GEO_BLOCKED, UNREACHABLE, GEO_BLOCKED, UNREACHABLE])
+
+    def test_progress_lines_are_whole_lines(self) -> None:
+        checks = [Check(f"p{index}", "method", returning("ok")) for index in range(12)]
+        stream = io.StringIO()
+        smoke.run_checks(checks, stream=stream, jobs=6)
+        lines = stream.getvalue().splitlines()
+        self.assertEqual(len(lines), 12)
+        for line in lines:
+            self.assertRegex(line, r"^  PASS\s+p\d+\s+method\s+\d+\.\ds  ok$")
+
+
+class VerdictTests(unittest.TestCase):
+    def outcome(self, provider: str, status: str) -> Outcome:
+        return Outcome(provider, "method", status, "detail", 0.1, None)
+
+    def test_strict_counts_every_non_pass_except_the_expected_block(self) -> None:
+        outcomes = [self.outcome("fred", PASS), self.outcome("kalshi", GEO_BLOCKED), self.outcome("fred", UNREACHABLE),
+                    self.outcome("cme_fedwatch", GEO_BLOCKED), self.outcome("yahoo", SKIPPED)]
+        verdict = smoke.weigh(outcomes)
+        self.assertEqual([o.provider for o in verdict.failing], ["kalshi", "fred"])
+        self.assertEqual([o.provider for o in verdict.tolerated], ["cme_fedwatch"])
+        self.assertEqual((verdict.passed, verdict.ran), (1, 4))
+        self.assertFalse(verdict.healthy)
+        self.assertFalse(verdict.starved, "the pass-share floor only applies to a tolerant run")
+
+    def test_allow_blocked_tolerates_the_network_statuses_only(self) -> None:
+        self.assertEqual(smoke.NETWORK_STATUSES, {GEO_BLOCKED, RATE_LIMITED, UNREACHABLE})
+        passing = [self.outcome("ok", PASS)] * 8
+        for status in (GEO_BLOCKED, RATE_LIMITED, UNREACHABLE):
+            with self.subTest(status=status):
+                verdict = smoke.weigh([*passing, self.outcome("x", status)], allow_blocked=True)
+                self.assertTrue(verdict.healthy)
+                self.assertEqual(len(verdict.tolerated), 1)
+        for status in (STALE, SCHEMA_DRIFT, FAIL):
+            with self.subTest(status=status):
+                verdict = smoke.weigh([*passing, self.outcome("x", status)], allow_blocked=True)
+                self.assertFalse(verdict.healthy)
+                self.assertEqual([o.status for o in verdict.failing], [status])
+
+    def test_a_tolerant_run_still_has_to_prove_something(self) -> None:
+        self.assertEqual(smoke.MIN_PASS_SHARE, 0.5)
+        blocked = [self.outcome(f"p{index}", GEO_BLOCKED) for index in range(6)]
+        mostly_blocked = smoke.weigh([*blocked, *[self.outcome("ok", PASS)] * 5], allow_blocked=True)
+        self.assertTrue(mostly_blocked.starved)
+        self.assertFalse(mostly_blocked.healthy)
+        half = smoke.weigh([*blocked, *[self.outcome("ok", PASS)] * 6], allow_blocked=True)
+        self.assertFalse(half.starved)
+        self.assertTrue(half.healthy)
+
+    def test_the_expected_block_does_not_count_towards_the_share(self) -> None:
+        fedwatch = self.outcome("cme_fedwatch", GEO_BLOCKED)
+        alone = smoke.weigh([fedwatch], allow_blocked=True)
+        self.assertEqual((alone.passed, alone.ran, alone.pass_share), (0, 1, 1.0))
+        self.assertTrue(alone.healthy, "--only cme_fedwatch must not read as a starved run")
+        even = smoke.weigh([fedwatch, self.outcome("fred", PASS), self.outcome("kalshi", GEO_BLOCKED)], allow_blocked=True)
+        self.assertEqual(even.pass_share, 0.5)
+        self.assertTrue(even.healthy)
+
+    def test_skipped_checks_do_not_count_towards_the_share(self) -> None:
+        verdict = smoke.weigh([self.outcome("yahoo", SKIPPED)] * 5 + [self.outcome("fred", PASS)], allow_blocked=True)
+        self.assertEqual((verdict.passed, verdict.ran, verdict.pass_share), (1, 1, 1.0))
+        self.assertTrue(verdict.healthy)
+        self.assertTrue(smoke.weigh([self.outcome("yahoo", SKIPPED)], allow_blocked=True).healthy)
+        self.assertTrue(smoke.weigh([], allow_blocked=True).healthy)
+
+
+class NightlyRunTests(unittest.TestCase):
+    """The first GitHub-hosted run, replayed: FRED never answered a datacenter address."""
+
+    def setUp(self) -> None:
+        self.fred_calls = 0
+
+        def fred_timeout() -> str:
+            self.fred_calls += 1
+            raise HttpClientError(
+                "request failed (TimeoutError: The read operation timed out): "
+                "https://fred.stlouisfed.org/graph/fredgraph.csv?id=X", url="u")
+
+        series = ("BAMLH0A0HYM2", "BAMLC0A0CM", "T10YIE", "T5YIFR", "DFII10", "T10Y2Y", "SOFR", "NFCI",
+                  "MORTGAGE30US", "GDPNOW", "SAHMREALTIME", "DGS10", "DGS2", "WALCL")
+        self.checks = [
+            *[Check(f"p{index // 4}", f"m{index}", returning(Fresh("ok", "2999-01-01", 5))) for index in range(83)],
+            Check("cme_fedwatch", "get_probabilities", raising(ProviderError("CME blocks automated clients"))),
+            *[Check("fred", f"get_series({name})", fred_timeout) for name in series],
+            Check("snapshots", "snapshot(recession)", raising(smoke.UpstreamUnavailable("only 3 cards", UNREACHABLE))),
+        ]
+
+    def test_plain_strict_still_reports_it_as_a_failure(self) -> None:
+        code, output = run_cli(self.checks, "--strict")
+        self.assertEqual(code, 1)
+        self.assertIn("UNREACHABLE=15", output)
+        self.assertIn("Verdict: FAILED — 15 check(s) fail the run: fred.get_series(BAMLH0A0HYM2) (UNREACHABLE)", output)
+        self.assertIn("and 7 more", output)
+
+    def test_allow_blocked_keeps_the_nightly_green_and_says_why(self) -> None:
+        code, output = run_cli(self.checks, "--strict", "--allow-blocked", "--jobs", "4")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.fred_calls, 1, "one timeout, not fourteen")
+        self.assertIn("GEO-BLOCKED=1, PASS=83, UNREACHABLE=15", output)
+        self.assertIn("Verdict: OK — nothing fails the run; 16 tolerated", output)
+        self.assertRegex(output, r"UNREACHABLE\s+fred\s+0/14 checks passed")
+
+    def test_a_real_fault_still_turns_it_red(self) -> None:
+        for status, run in ((STALE, returning(Fresh("x", "2001-01-01", 1))), (SCHEMA_DRIFT, raising(Hollow("empty"))),
+                            (FAIL, raising(http_error(500)))):
+            with self.subTest(status=status):
+                code, output = run_cli([*self.checks, Check("nyfed", "get_reverse_repo", run)],
+                                       "--strict", "--allow-blocked")
+                self.assertEqual(code, 1)
+                self.assertIn(f"Verdict: FAILED — 1 check(s) fail the run: nyfed.get_reverse_repo ({status})", output)
+
+    def test_a_network_that_blocks_most_sources_is_red(self) -> None:
+        blocked = [Check(f"b{index}", "method", raising(http_error(403))) for index in range(90)]
+        code, output = run_cli([*self.checks, *blocked], "--strict", "--allow-blocked")
+        self.assertEqual(code, 1)
+        self.assertIn("Verdict: FAILED — only 83 of 189 checks passed", output)
+
+    def test_allow_blocked_without_strict_changes_nothing(self) -> None:
+        code, output = run_cli(self.checks, "--allow-blocked")
+        self.assertEqual(code, 0)
+        self.assertNotIn("Verdict:", output)
+
+    def test_summary_file_is_the_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "ledger.md"
+            code, _ = run_cli(self.checks, "--strict", "--allow-blocked", "--summary", str(path))
+            ledger = path.read_text(encoding="utf-8")
+        self.assertEqual(code, 0)
+        self.assertTrue(ledger.startswith("## Live smoke: 🟢 healthy, with sources blocked on this network\n"))
+        self.assertIn("**83 of 99 checks PASS** across 24 providers · 0 fail the run · 16 tolerated", ledger)
+        for row in ("| ✅ PASS | 83 | — |", "| ⏳ STALE | 0 | **yes** |", "| 🧩 SCHEMA-DRIFT | 0 | **yes** |",
+                    "| ❌ FAIL | 0 | **yes** |", "| 🚫 GEO-BLOCKED | 1 | no: this runner's network |",
+                    "| 🔌 UNREACHABLE | 15 | no: this runner's network |", "| 🐢 RATE-LIMITED | 0 | no: this runner's network |",
+                    "| ➖ SKIPPED | 0 | — |"):
+            with self.subTest(row=row):
+                self.assertIn(row, ledger)
+        self.assertIn("### Needs attention\n\nNothing. No check failed the run.", ledger)
+        self.assertIn("### Tolerated: blocked or unreachable from this network", ledger)
+        self.assertIn("| fred | `get_series(SOFR)` | 🔌 UNREACHABLE | not run: get_series(BAMLH0A0HYM2) got no answer", ledger)
+        self.assertIn("| fred | 🔌 UNREACHABLE | 0/14 | — |", ledger)
+        self.assertIn("| p0 | ✅ PASS | 4/4 | 2999-01-01 |", ledger)
+
+    def test_ledger_of_a_broken_run(self) -> None:
+        outcomes = [
+            Outcome("fred", "get_series(DGS10)", PASS, "4.1 [data 2026-12-08]", 0.4, "2026-12-08"),
+            Outcome("nyfed", "get_reverse_repo", STALE, "RRP | old\nrow", 0.2, "2026-11-01"),
+            Outcome("kalshi", "list_markets", GEO_BLOCKED, "HTTP 403", 0.1, None),
+        ]
+        strict = smoke.render_ledger(outcomes, smoke.weigh(outcomes))
+        self.assertIn("## Live smoke: 🔴 2 check(s) need attention", strict)
+        self.assertIn("| 🚫 GEO-BLOCKED | 1 | **yes** |", strict)
+        self.assertIn("| nyfed | `get_reverse_repo` | ⏳ STALE | RRP \\| old row |", strict)
+        self.assertNotIn("### Tolerated", strict)
+        tolerant = smoke.render_ledger(outcomes, smoke.weigh(outcomes, allow_blocked=True))
+        self.assertIn("## Live smoke: 🔴 1 check(s) need attention", tolerant)
+        self.assertIn("| kalshi | `list_markets` | 🚫 GEO-BLOCKED | HTTP 403 |", tolerant)
+        report_only = smoke.render_ledger(outcomes, smoke.weigh(outcomes), strict=False)
+        self.assertIn("| ⏳ STALE | 1 | no (report only) |", report_only)
+        starved = smoke.weigh([outcomes[2]] * 3 + [outcomes[0]], allow_blocked=True)
+        self.assertIn("🔴 only 1 of 4 checks passed", smoke.render_ledger([outcomes[2]] * 3 + [outcomes[0]], starved))
+        clean = smoke.render_ledger(outcomes[:1], smoke.weigh(outcomes[:1]))
+        self.assertTrue(clean.startswith("## Live smoke: 🟢 healthy\n"))
+
+    def test_json_verdict_names_what_was_tolerated(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, output = run_cli(self.checks, "--strict", "--allow-blocked", "--json")
+        verdict = json.loads(output)["verdict"]
+        self.assertEqual(code, 0)
+        self.assertTrue(verdict["healthy"])
+        self.assertEqual(verdict["failing"], [])
+        self.assertEqual(len(verdict["tolerated"]), 16)
+        self.assertIn("cme_fedwatch.get_probabilities", verdict["tolerated"])
+        self.assertEqual(verdict["totals"], {"GEO-BLOCKED": 1, "PASS": 83, "UNREACHABLE": 15})
+
+
+class SnapshotCheckTests(unittest.TestCase):
+    """The end-to-end snapshot check must say *why* it came up short."""
+
+    def run_snapshot_check(self, result) -> Outcome:
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("offline")):
+            check = next(c for c in smoke.build_checks() if c.provider == "snapshots")
+        with mock.patch.object(smoke, "snapshot", return_value=result):
+            return run_pinned([check])[0]
+
+    def result(self, cards: int, derived: int, errors: dict[str, str]):
+        from digital_oracle import make_card
+        from digital_oracle.snapshots import SnapshotResult
+
+        card = make_card("c", "src", "Card", 1.0, "%", "2026-12-08", today=TODAY)
+        return SnapshotResult(topic="recession", title="T", question="Q", generated_at="now",
+                              cards=[card] * cards, derived_cards=[card] * derived, errors=errors, elapsed_seconds=1.0)
+
+    def test_full_snapshot_passes(self) -> None:
+        outcome = self.run_snapshot_check(self.result(7, 5, {}))
+        self.assertEqual(outcome.status, PASS)
+        self.assertIn("7 cards + 5 derived", outcome.detail)
+
+    def test_snapshot_starved_by_an_unreachable_source_is_unreachable(self) -> None:
+        timeout = "HttpClientError: request failed (TimeoutError: The read operation timed out): https://fred"
+        outcome = self.run_snapshot_check(self.result(3, 1, {"curve": timeout, "hy_oas": timeout, "sahm": timeout}))
+        self.assertEqual(outcome.status, UNREACHABLE)
+        self.assertIn("only 3 cards + 1 derived", outcome.detail)
+
+    def test_the_worst_network_cause_is_reported(self) -> None:
+        errors = {"curve": "HttpClientError: request failed (TimeoutError: timed out): u",
+                  "polymarket": "HttpClientError: request failed (HTTP 403 Forbidden): u"}
+        self.assertEqual(self.run_snapshot_check(self.result(2, 0, errors)).status, GEO_BLOCKED)
+
+    def test_a_real_fault_among_the_errors_is_schema_drift(self) -> None:
+        errors = {"curve": "HttpClientError: request failed (TimeoutError: timed out): u",
+                  "sahm": "ProviderParseError: FRED returned no observations"}
+        self.assertEqual(self.run_snapshot_check(self.result(3, 1, errors)).status, SCHEMA_DRIFT)
+
+    def test_too_few_cards_without_any_error_is_schema_drift(self) -> None:
+        self.assertEqual(self.run_snapshot_check(self.result(2, 1, {})).status, SCHEMA_DRIFT)
+        self.assertEqual(self.run_snapshot_check(self.result(7, 0, {})).status, SCHEMA_DRIFT)
 
 
 class CheckoutScriptTests(unittest.TestCase):

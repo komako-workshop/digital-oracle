@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     smoke_parser = subparsers.add_parser(
         "smoke",
-        help="live health check of every data source (PASS / STALE / SCHEMA-DRIFT / GEO-BLOCKED / FAIL)",
+        help="live health check of every data source (PASS / STALE / SCHEMA-DRIFT / GEO-BLOCKED / UNREACHABLE / FAIL)",
     )
     from .smoke import add_arguments
 

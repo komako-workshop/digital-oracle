@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, TypeVar
 
 from digital_oracle.cache import TTLCache
 from digital_oracle.http import JsonHttpClient, UrllibJsonClient
@@ -28,6 +28,8 @@ from .base import ProviderParseError, SignalProvider
 
 NYFED_API_URL = "https://markets.newyorkfed.org/api"
 NYFED_TTL_SECONDS = 600.0
+
+_Parsed = TypeVar("_Parsed")
 
 #: Reference rates and the URL segment each lives under.
 _RATE_PATHS = {
@@ -211,23 +213,38 @@ class NyFedProvider(SignalProvider):
         self.http_client: JsonHttpClient = http_client or UrllibJsonClient()
         self.cache = cache if cache is not None else TTLCache()
 
-    def _get(self, path: str, params: Mapping[str, object] | None = None) -> Any:
+    def _get(
+        self,
+        path: str,
+        parse: Callable[[Any], _Parsed],
+        params: Mapping[str, object] | None = None,
+    ) -> _Parsed:
+        """Fetch ``path`` and cache what ``parse`` makes of it.
+
+        ``parse`` runs inside the cached call, so an empty or malformed answer
+        raises there and is never stored: the next call asks upstream again
+        instead of replaying a bad response for the ten-minute TTL.
+        """
         key = ("nyfed", path, tuple(sorted((params or {}).items())))
         return self.cache.get_or_call(
             key,
             NYFED_TTL_SECONDS,
-            lambda: self.http_client.get_json(f"{NYFED_API_URL}/{path}", params=params),
+            lambda: parse(self.http_client.get_json(f"{NYFED_API_URL}/{path}", params=params)),
         )
 
     # ── reference rates ──────────────────────────────────────────
 
     def get_reference_rates(self) -> dict[str, NyFedRate]:
         """Latest EFFR, OBFR, SOFR, TGCR and BGCR, keyed by rate type."""
-        rows = _rate_rows(self._get("rates/all/latest.json"))
-        rates = {row.rate_type: row for row in rows}
-        if "SOFR" not in rates and "EFFR" not in rates:
-            raise ProviderParseError("NY Fed latest rates carry neither SOFR nor EFFR")
-        return rates
+
+        def parse(payload: Any) -> dict[str, NyFedRate]:
+            rates = {row.rate_type: row for row in _rate_rows(payload)}
+            if "SOFR" not in rates and "EFFR" not in rates:
+                raise ProviderParseError("NY Fed latest rates carry neither SOFR nor EFFR")
+            return rates
+
+        # A copy, so a caller editing the dict cannot change the cached answer.
+        return dict(self._get("rates/all/latest.json", parse))
 
     def get_rate_history(self, rate_type: str = "SOFR", *, days: int = 45) -> list[NyFedRate]:
         """Daily prints of one reference rate, oldest first."""
@@ -237,46 +254,55 @@ class NyFedProvider(SignalProvider):
             raise ValueError(f"unknown reference rate {rate_type!r}; use one of {', '.join(_RATE_PATHS)}")
         end = date.today()
         start = end - timedelta(days=max(1, days))
-        rows = _rate_rows(
+
+        def parse(payload: Any) -> tuple[NyFedRate, ...]:
+            rows = _rate_rows(payload)
+            if not rows:
+                raise ProviderParseError(f"NY Fed returned no {cleaned} prints since {start.isoformat()}")
+            rows.sort(key=lambda row: row.date)
+            return tuple(rows)
+
+        return list(
             self._get(
                 f"rates/{path}/search.json",
+                parse,
                 {"startDate": start.isoformat(), "endDate": end.isoformat()},
             )
         )
-        if not rows:
-            raise ProviderParseError(f"NY Fed returned no {cleaned} prints since {start.isoformat()}")
-        rows.sort(key=lambda row: row.date)
-        return rows
 
     # ── facilities ───────────────────────────────────────────────
 
     def _facility(self, facility: str, operation_type: str, days: int) -> NyFedFacilityUsage:
         end = date.today()
         start = end - timedelta(days=max(7, days))
-        payload = self._get(
+
+        def parse(payload: Any) -> NyFedFacilityUsage:
+            operations = [
+                operation
+                for operation in _parse_operations(payload)
+                if operation.operation_type.lower() == operation_type.lower()
+            ]
+            if not operations:
+                raise ProviderParseError(
+                    f"NY Fed returned no {operation_type} operations since {start.isoformat()}"
+                )
+            totals: dict[str, float] = {}
+            for operation in operations:
+                totals[operation.date] = totals.get(operation.date, 0.0) + operation.accepted_usd
+            return NyFedFacilityUsage(
+                facility=facility,
+                operations=tuple(operations),
+                daily_totals=sorted_observations(Observation(day, total) for day, total in totals.items()),
+            )
+
+        return self._get(
             "rp/results/search.json",
+            parse,
             {
                 "startDate": start.isoformat(),
                 "endDate": end.isoformat(),
                 "operationTypes": operation_type,
             },
-        )
-        operations = [
-            operation
-            for operation in _parse_operations(payload)
-            if operation.operation_type.lower() == operation_type.lower()
-        ]
-        if not operations:
-            raise ProviderParseError(
-                f"NY Fed returned no {operation_type} operations since {start.isoformat()}"
-            )
-        totals: dict[str, float] = {}
-        for operation in operations:
-            totals[operation.date] = totals.get(operation.date, 0.0) + operation.accepted_usd
-        return NyFedFacilityUsage(
-            facility=facility,
-            operations=tuple(operations),
-            daily_totals=sorted_observations(Observation(day, total) for day, total in totals.items()),
         )
 
     def get_reverse_repo(self, *, days: int = 45) -> NyFedFacilityUsage:

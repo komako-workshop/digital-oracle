@@ -1,15 +1,25 @@
-name: Live smoke
+name: Nightly Live Sources
 
 # Nightly health check of every data source against the real upstreams.
 #
-# Read the result with the runner's network in mind. GitHub-hosted runners sit
-# on datacenter IP ranges, and several sources treat those differently from a
-# home connection: Polymarket, Kalshi, ChinaMoney and Yahoo may report
-# GEO-BLOCKED or RATE-LIMITED here while working from a residential network.
-# A red run therefore means "open the report", not "the provider is broken".
+# What turns this job red, and what does not:
 #
-# cme_fedwatch is expected to be GEO-BLOCKED everywhere (CME rejects automated
-# clients). The strict mode already excludes it, so it never fails this job.
+#   red     STALE, SCHEMA-DRIFT or FAIL on any check: a feed stopped updating,
+#           a payload changed shape, or an endpoint answered with an error.
+#           Also red: fewer than half the checks passing, because a runner
+#           that is blocked almost everywhere proves nothing.
+#   green   GEO-BLOCKED, RATE-LIMITED and UNREACHABLE (--allow-blocked). Those
+#           describe this runner's network, not the code. GitHub-hosted runners
+#           sit on datacenter addresses, which some sources refuse or leave
+#           hanging while answering a home connection. On the first run here
+#           (2026-12-09) 83 of 99 checks passed and the only casualty was FRED,
+#           whose chart CSV never answers a datacenter address; cme_fedwatch is
+#           blocked everywhere and is always tolerated.
+#
+# Either way the job summary carries the full ledger (PASS / STALE /
+# SCHEMA-DRIFT / FAIL / GEO-BLOCKED / UNREACHABLE / RATE-LIMITED / SKIPPED,
+# then every non-passing check with its detail), so a green run with tolerated
+# rows is still worth a glance.
 #
 # The smoke runs exactly once. Its report is uploaded whether or not it
 # passed, and the last step replays the captured exit code.
@@ -26,14 +36,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: live-smoke
+  group: live-smoke-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   smoke:
     name: Live smoke (strict)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -51,18 +61,30 @@ jobs:
         shell: bash
         run: |
           set +e
-          # --json puts the JSON document alone on stdout; the status table
-          # goes to stderr.
-          digital-oracle smoke --strict --json > smoke-report.json 2> smoke-table.txt
-          code=$?
+          # stdout is the JSON report alone. The status table is on stderr: it
+          # streams into this log as each check finishes (so a hung run shows
+          # where it stopped) and is kept in a file for the artifact.
+          # Four providers run side by side and a check is abandoned after 45 s,
+          # which bounds the whole run to a few minutes.
+          digital-oracle smoke --strict --allow-blocked --jobs 4 --check-timeout 45 --json --summary smoke-summary.md \
+            2>&1 >smoke-report.json | tee smoke-table.txt
+          code=${PIPESTATUS[0]}
           set -e
           echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
-          cat smoke-table.txt
-          {
-            echo '```text'
-            cat smoke-table.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY" || true
+          if [ -s smoke-summary.md ]; then
+            cat smoke-summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "## Live smoke: no ledger was written (exit code ${code})"
+              echo '```text'
+              cat smoke-table.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          verdict="$(grep '^Verdict:' smoke-table.txt | tail -n 1)"
+          if [ -n "${verdict}" ]; then
+            echo "::notice title=Live smoke::${verdict}"
+          fi
 
       - name: Upload the report
         if: always()
@@ -72,11 +94,12 @@ jobs:
           path: |
             smoke-report.json
             smoke-table.txt
+            smoke-summary.md
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Fail when a source is unexpectedly unhealthy
+      - name: Fail when a source is broken, stale or drifting
         if: steps.smoke.outputs.exit_code != '0'
         run: |
-          echo "::error::The strict live smoke exited with code ${{ steps.smoke.outputs.exit_code }}. See the live-smoke-report artifact."
+          echo "::error::The live smoke exited with code ${{ steps.smoke.outputs.exit_code }}: a check is STALE, SCHEMA-DRIFT or FAIL (blocked and unreachable sources are tolerated). The job summary lists it under 'Needs attention'."
           exit 1

@@ -8,10 +8,13 @@ checked against the code that actually ships.
 from __future__ import annotations
 
 import ast
+import builtins
 import dataclasses
+import inspect
 import re
 import sys
 import unittest
+from datetime import date
 from pathlib import Path
 
 try:  # Python 3.11+
@@ -24,6 +27,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import digital_oracle
+from digital_oracle import cards as cards_module
+from digital_oracle import signals as signals_module
+from digital_oracle import snapshots as snapshots_module
 from digital_oracle.providers.base import SignalProvider
 
 DOCS = ("SKILL.md", "README.md", "README.zh-CN.md", "references/providers.md", "references/symbols.md")
@@ -71,6 +77,13 @@ PROVIDER_ROW = re.compile(r"^\| `(\w+Provider)` \|.*$", re.MULTILINE)
 #: READMEs that shape is reserved for the preset-topic table.
 TOPIC_ROW = re.compile(r"^\| `([a-z][a-z0-9_]*)` \|", re.MULTILINE)
 
+#: One row of the SKILL.md signal atlas:
+#: ``| **`XProvider`** · T1<br>`method()` … | reads | reach for it when | cadence · traps |``
+ATLAS_ROW = re.compile(r"^\| \*\*`(\w+Provider)`\*\* · (T[1-4](?:–[1-4])?)<br>(.*)\|\s*$", re.MULTILINE)
+BACKTICKED = re.compile(r"`([^`\n]+)`")
+BASH_BLOCK = re.compile(r"```bash\n(.*?)```", re.DOTALL)
+REPO_SLUG = "komako-workshop/digital-oracle"
+
 #: Counts that were true in an earlier release. Each pattern is narrow on
 #: purpose: "10 new providers" or "14 → 24" must not trip it.
 STALE_COUNT_PATTERNS = (
@@ -102,6 +115,62 @@ def parsed_blocks() -> list[tuple[str, ast.Module]]:
     return trees
 
 
+def atlas_rows() -> dict[str, tuple[str, list[str]]]:
+    """Provider → (tier, [entry points, reads, reach for it when, cadence · traps])."""
+    rows: dict[str, tuple[str, list[str]]] = {}
+    for match in ATLAS_ROW.finditer(read("SKILL.md")):
+        cells = [cell.strip() for cell in match.group(3).split(" | ")]
+        rows[match.group(1)] = (match.group(2), cells)
+    return rows
+
+
+def signal_factories() -> set[str]:
+    return {name for name in signals_module.__all__ if name.endswith("_signal")}
+
+
+def code_vocabulary() -> set[str]:
+    """Every public name an agent could legitimately be told to use.
+
+    Module-level names, attributes and dataclass fields of every exported
+    class, the parameter names of every public callable, and the topic ids.
+    """
+    names: set[str] = set(dir(builtins))
+    owners: list[object] = [digital_oracle, signals_module, cards_module, snapshots_module]
+    owners += [getattr(digital_oracle, name) for name in digital_oracle.__all__]
+    owners += [signals_module.SignalOutput, snapshots_module.SnapshotResult, digital_oracle.GatherResult]
+    for owner in owners:
+        if not (inspect.ismodule(owner) or inspect.isclass(owner)):
+            continue
+        for attribute in dir(owner):
+            if attribute.startswith("_"):
+                continue
+            names.add(attribute)
+            member = getattr(owner, attribute, None)
+            if callable(member):
+                try:
+                    names.update(inspect.signature(member).parameters)
+                except (TypeError, ValueError):
+                    pass
+        if inspect.isclass(owner) and dataclasses.is_dataclass(owner):
+            names.update(field.name for field in dataclasses.fields(owner))
+    names.update(topic.id for topic in digital_oracle.list_topics())
+    return names
+
+
+def regression_scenarios() -> tuple[int, int]:
+    """(scenarios, live calls) in scripts/regression_runner.py, read from its source."""
+    tree = ast.parse(read("scripts/regression_runner.py"))
+    scenarios = calls = 0
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Subscript)):
+            continue
+        target = node.targets[0].value
+        if isinstance(target, ast.Name) and target.id == "TESTS" and isinstance(node.value, ast.Tuple):
+            scenarios += 1
+            calls += len(node.value.elts[1].keys)  # type: ignore[attr-defined]
+    return scenarios, calls
+
+
 class VersionTests(unittest.TestCase):
     def test_skill_frontmatter_matches_package_version(self) -> None:
         match = re.search(r"^version:\s*(\S+)\s*$", read("SKILL.md"), re.MULTILINE)
@@ -113,6 +182,29 @@ class VersionTests(unittest.TestCase):
         frontmatter = read("SKILL.md").split("---")[1]
         self.assertRegex(frontmatter, r"(?m)^name:\s*digital-oracle\s*$")
         self.assertRegex(frontmatter, r"(?m)^description:\s*\S")
+
+    def test_skill_frontmatter_is_clean(self) -> None:
+        """Only the keys a skill loader reads, each on one line, nothing else."""
+        text = read("SKILL.md")
+        self.assertTrue(text.startswith("---\n"), "frontmatter must open the file")
+        lines = text.split("---")[1].strip().splitlines()
+        keys = [line.split(":", 1)[0] for line in lines]
+        self.assertEqual(keys, ["name", "version", "description", "metadata"])
+        self.assertIn('"bins": ["uv"]', lines[3], "OpenClaw needs to know the skill shells out to uv")
+
+    def test_skill_description_is_a_usable_trigger(self) -> None:
+        """The description is all a host model sees before it decides to load the skill."""
+        match = re.search(r'(?m)^description: "([^"\n]+)"$', read("SKILL.md").split("---")[1])
+        self.assertIsNotNone(match, "description must be one double-quoted line without inner double quotes")
+        assert match is not None
+        description = match.group(1)
+        self.assertLessEqual(len(description), 1024, "Agent Skills cap the description at 1024 characters")
+        self.assertGreater(len(description), 300)
+        self.assertIn(f"{PROVIDER_COUNT} zero-API-key live financial sources", description)
+        for trigger in ("Polymarket", "Kalshi", "FRED", "CFTC", "CBOE", "NY Fed", "Hyperliquid",
+                        "H100 GPU spot", "SEC EDGAR", "A-share", "probability"):
+            with self.subTest(trigger=trigger):
+                self.assertIn(trigger, description)
 
 
 class ExportTests(unittest.TestCase):
@@ -295,6 +387,289 @@ class ProviderCoverageTests(unittest.TestCase):
         for name in DOCS:
             with self.subTest(doc=name):
                 self.assertNotRegex(read(name), r"(?i)brier")
+                self.assertNotRegex(read(name), r"(?i)track[- ]record|leaderboard|scoreboard|战绩|打分榜")
+
+
+class SkillAtlasTests(unittest.TestCase):
+    """SKILL.md routes by a 24-row atlas; every row has to describe code that exists."""
+
+    def test_atlas_has_exactly_one_row_per_working_provider(self) -> None:
+        text = read("SKILL.md")
+        self.assertIn(f"## The {PROVIDER_COUNT}-Source Signal Atlas", text)
+        listed = [match.group(1) for match in ATLAS_ROW.finditer(text)]
+        self.assertEqual(len(listed), PROVIDER_COUNT, "a provider is missing from the atlas or listed twice")
+        self.assertEqual(set(listed), WORKING_PROVIDERS)
+
+    def test_every_row_says_what_when_and_how_fresh(self) -> None:
+        for provider, (tier, cells) in atlas_rows().items():
+            with self.subTest(provider=provider):
+                self.assertRegex(tier, r"^T[1-4](–[1-4])?$")
+                self.assertEqual(len(cells), 4, "entry points | reads | reach for it when | cadence · traps")
+                for label, cell in zip(("reads", "reach for it when", "cadence and traps"), cells[1:]):
+                    self.assertGreater(len(cell), 40, f"the {label!r} cell is too thin to route on")
+
+    def test_tiers_follow_the_evidence_hierarchy(self) -> None:
+        rows = atlas_rows()
+        for provider in ("BisProvider", "WorldBankProvider"):
+            self.assertEqual(rows[provider][0], "T3", f"{provider} is a slow baseline")
+        self.assertEqual(rows["WebSearchProvider"][0], "T4", "web text only verifies facts")
+        for provider in ("PolymarketProvider", "KalshiProvider", "FedFundsFuturesProvider", "GpuSpotProvider",
+                         "HyperliquidProvider", "DefiLlamaProvider", "EdgarProvider", "YFinanceProvider"):
+            self.assertEqual(rows[provider][0], "T1", f"{provider} is money on the line")
+        for provider in ("CftcCotProvider", "NyFedProvider", "FiscalDataProvider", "USTreasuryProvider"):
+            self.assertEqual(rows[provider][0], "T2", f"{provider} is structure and positioning")
+        for tier in ("1 · Money on the line", "2 · Structure and positioning", "3 · Slow baselines", "4 · News and web"):
+            self.assertIn(f"| **{tier}** |", read("SKILL.md"))
+
+    def test_entry_points_are_real_methods(self) -> None:
+        checked = 0
+        for provider, (_, cells) in atlas_rows().items():
+            methods = re.findall(r"`(\w+)\(\)`", cells[0])
+            self.assertTrue(methods, f"{provider} lists no entry point")
+            for method in methods:
+                checked += 1
+                with self.subTest(provider=provider, method=method):
+                    self.assertTrue(
+                        callable(getattr(getattr(digital_oracle, provider), method, None)),
+                        f"{provider} has no method {method}",
+                    )
+            # Methods named anywhere else in the row belong to that provider too.
+            for method in re.findall(r"`(\w+)\(\)`", " ".join(cells[1:])):
+                with self.subTest(provider=provider, mentioned=method):
+                    owners = (getattr(digital_oracle, provider), signals_module, *self._result_types(provider))
+                    self.assertTrue(any(callable(getattr(owner, method, None)) for owner in owners),
+                                    f"{method}() is not on {provider}, its results, or digital_oracle.signals")
+        self.assertGreaterEqual(checked, 60)
+
+    @staticmethod
+    def _result_types(provider: str) -> tuple[type, ...]:
+        return {
+            "YFinanceProvider": (digital_oracle.OptionsChain,),
+            "KalshiProvider": (digital_oracle.KalshiProvider,),
+            "ChinaMacroProvider": (digital_oracle.ChinaMacroSnapshot,),
+        }.get(provider, ())
+
+    def test_identifiers_in_the_atlas_exist_in_code(self) -> None:
+        rows = atlas_rows()
+
+        def caps(provider: str) -> set[str]:
+            return {token for token in BACKTICKED.findall(" ".join(rows[provider][1]))
+                    if re.fullmatch(r"[A-Z0-9][A-Z0-9 ]+", token)}
+
+        fred = caps("FredProvider")
+        self.assertEqual(fred - set(digital_oracle.FRED_SERIES), set(), "not on the FRED whitelist")
+        self.assertEqual(set(digital_oracle.FRED_SERIES) - fred, set(), "whitelisted but missing from the atlas")
+        self.assertEqual(caps("CftcCotProvider"), set(digital_oracle.TFF_MARKETS))
+
+        from digital_oracle.providers.cboe import CBOE_INDEXES
+        from digital_oracle.providers.gpu_spot import VAST_MODEL_NAMES
+
+        self.assertLessEqual(caps("CboeProvider"), set(CBOE_INDEXES))
+        self.assertEqual(caps("GpuSpotProvider"), set(VAST_MODEL_NAMES))
+        # Kalshi series are remote ids: the atlas may only name ones the reference documents.
+        reference = read("references/providers.md")
+        for series in caps("KalshiProvider"):
+            with self.subTest(series=series):
+                self.assertIn(f"`{series}`", reference)
+
+    def test_known_traps_are_spelled_out(self) -> None:
+        """The mistakes an agent makes when a row is vague, each pinned to the row that prevents it."""
+        rows = {provider: " | ".join(cells) for provider, (_, cells) in atlas_rows().items()}
+        expectations = {
+            "CftcCotProvider": ("as of Tuesday, released Friday", "physical commodities only"),
+            "FinraProvider": ("short-sale volume, not short interest",),
+            "ChinaMacroProvider": ("`northbound_net_cny` is `None`", "not zero", "`delta_30d` can be `None`"),
+            "GpuSpotProvider": ("thin spot market", "`trend n/a`", "report `n`", "`is_thin`"),
+            "HyperliquidProvider": ("`trend n/a`", "`annualized_pct`", "`open_interest_usd`"),
+            "FedFundsFuturesProvider": ("monthly average rate, not per-meeting odds", "`KXFED`",
+                                        "never call `CMEFedWatchProvider`", "`current_effr`"),
+            "KalshiProvider": ("`KXFED`", "always pass `category`", "not 50%"),
+            "PolymarketProvider": ("**not** 0%", "100K USD"),
+            "EastmoneyProvider": ("after the close", "derived"),
+            "YFinanceProvider": ("0DTE", "`yfinance`"),
+            "YahooPriceProvider": ("`yfinance`", "`yahoo_signal()`"),
+            "EdgarProvider": ("10b5-1", "`filings_failed`"),
+            "FredProvider": ("3.60 = 360 bp", "`change_vs_previous`"),
+            "FearGreedProvider": ("never count it as independent",),
+            "WorldBankProvider": ("Never a timing signal",),
+            "WebSearchProvider": ("never evidence",),
+        }
+        for provider, phrases in expectations.items():
+            for phrase in phrases:
+                with self.subTest(provider=provider, phrase=phrase):
+                    self.assertIn(phrase, rows[provider])
+        # The claims above are only true while the code keeps behaving that way.
+        connect = {field.name: field for field in dataclasses.fields(digital_oracle.StockConnectFlow)}
+        self.assertIn("northbound_net_cny", connect)
+        self.assertEqual(digital_oracle.GpuSpotQuote(
+            model="H100", venue="akash", median=1.0, p25=None, p75=None, low=1.0, high=1.0, n=3,
+            n_available=1, as_of="2026-12-09", note="").is_thin, True)
+
+    def test_blocked_and_legacy_providers_are_never_recommended(self) -> None:
+        skill = read("SKILL.md")
+        self.assertNotIn("StooqProvider", skill, "a legacy alias has no place in the routing guide")
+        mentions = [line for line in skill.splitlines() if "CMEFedWatchProvider" in line]
+        self.assertEqual(len(mentions), 1, "name the blocked provider once, where its replacement lives")
+        self.assertIn("never call `CMEFedWatchProvider`", mentions[0])
+        self.assertIn("`get_fed_rate_path()`", mentions[0])
+        self.assertIn("`KXFED`", mentions[0])
+        self.assertTrue(callable(digital_oracle.FedFundsFuturesProvider.get_fed_rate_path))
+
+
+class SkillContractTests(unittest.TestCase):
+    """The parts of SKILL.md that decide how an agent behaves, pinned to the code they describe."""
+
+    def test_skill_stays_compact(self) -> None:
+        lines = read("SKILL.md").count("\n")
+        self.assertGreaterEqual(lines, 200, "the skill lost a section")
+        self.assertLessEqual(lines, 360, "SKILL.md is a briefing, not a manual: move detail to references/")
+        blocks = python_blocks("SKILL.md")
+        self.assertLessEqual(len(blocks), 2, "signatures belong in references/providers.md")
+        self.assertLessEqual(sum(block.count("\n") for block in blocks), 40)
+
+    def test_backticked_identifiers_exist_in_code(self) -> None:
+        """Zero stale references: every code-shaped name in SKILL.md resolves to something real."""
+        vocabulary = code_vocabulary()
+        prose = PYTHON_BLOCK.sub("", read("SKILL.md"))
+        checked = 0
+        for token in sorted(set(BACKTICKED.findall(prose))):
+            call = re.fullmatch(r"(?:\w+\.)?(\w+)\(\)", token)
+            snake = re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", token)
+            dotted = re.fullmatch(r"([a-z_]+)\.([a-z_]+)", token)
+            camel = re.fullmatch(r"[A-Z][a-z]+(?:[A-Z][A-Za-z0-9]*)+", token)
+            if token.startswith("digital_oracle."):
+                checked += 1
+                with self.subTest(module=token):
+                    __import__(token)
+                continue
+            name = (call.group(1) if call else snake.group(0) if snake
+                    else dotted.group(2) if dotted else camel.group(0) if camel else None)
+            if name is None:
+                continue
+            checked += 1
+            with self.subTest(token=token):
+                self.assertIn(name, vocabulary, f"SKILL.md mentions `{token}`, which does not exist in the code")
+        self.assertGreater(checked, 90, "expected SKILL.md to name its entry points in backticks")
+
+    def test_signal_factories_are_all_listed_and_all_real(self) -> None:
+        expected = signal_factories()
+        self.assertEqual(len(expected), 22)
+        for name in ("SKILL.md", "references/providers.md"):
+            mentioned = set(re.findall(r"`(?:sig\.)?(\w+_signal)\(", read(name)))
+            with self.subTest(doc=name):
+                self.assertEqual(mentioned, expected)
+
+    def test_reference_factory_signatures_match_the_code(self) -> None:
+        reference = read("references/providers.md")
+        for name in sorted(signal_factories()):
+            parameters = inspect.signature(getattr(signals_module, name)).parameters
+            match = re.search(rf"^\| `{name}\(([^`]*)\)` \|", reference, re.MULTILINE)
+            with self.subTest(factory=name):
+                self.assertIsNotNone(match, f"{name} has no row in the factory table")
+                assert match is not None
+                arguments = ast.parse(f"def documented({match.group(1)}): pass").body[0].args  # type: ignore[attr-defined]
+                names = [arg.arg for arg in (*arguments.args, *arguments.kwonlyargs)]
+                self.assertEqual(names, list(parameters))
+                self.assertEqual(
+                    [arg.arg for arg in arguments.kwonlyargs],
+                    [key for key, value in parameters.items() if value.kind is value.KEYWORD_ONLY],
+                    "keyword-only arguments must be documented after the *",
+                )
+                defaults = [*arguments.defaults, *(d for d in arguments.kw_defaults if d is not None)]
+                real = [value.default for value in parameters.values() if value.default is not value.empty]
+                self.assertEqual([ast.literal_eval(default) for default in defaults], real)
+
+    def test_derived_card_builders_exist(self) -> None:
+        for name in ("SKILL.md", "references/providers.md"):
+            builders = set(re.findall(r"`(\w+_card)\(", read(name)))
+            self.assertGreaterEqual(len(builders), 9, f"{name} should list the derived-card builders")
+            for builder in builders:
+                with self.subTest(doc=name, builder=builder):
+                    self.assertTrue(callable(getattr(cards_module, builder, None)))
+
+    def test_documented_commands_run(self) -> None:
+        from digital_oracle import cli, smoke
+
+        parser = cli.build_parser()
+        skill = read("SKILL.md")
+        commands = re.findall(r"python3 -m digital_oracle ([^`#\n]+)", skill)
+        self.assertGreaterEqual(len(commands), 2)
+        providers = {check.provider for check in smoke.build_checks()}
+        for command in commands:
+            argv = command.replace("<topic>", "gold").split()
+            with self.subTest(command=command.strip()):
+                args = parser.parse_args(argv)  # argparse exits on an unknown flag or command
+                for name in getattr(args, "only", []):
+                    self.assertIn(name, providers)
+        bash = "\n".join(BASH_BLOCK.findall(skill))
+        self.assertIn("uv run --with yfinance", bash)
+        self.assertNotIn("pip install .", skill, "the skill runs in place; installing is the README's business")
+
+    def test_snapshot_is_an_optional_shortcut_not_a_first_step(self) -> None:
+        """Design decision: the agent routes by the atlas. Presets must not become the workflow."""
+        lines = read("SKILL.md").splitlines()
+        mentions = [index for index, line in enumerate(lines) if re.search(r"\bsnapshot\(|snapshot <topic>", line)]
+        self.assertEqual(len(mentions), 1, "snapshot(topic) gets one mention, in the shortcut note")
+        note = lines[mentions[0]] + " " + lines[mentions[0] + 1]
+        self.assertTrue(note.startswith("**Optional shortcut.**"))
+        self.assertIn("never a required first step", note)
+        for topic in digital_oracle.list_topics():
+            self.assertIn(f"`{topic.id}`", note)
+        self.assertNotRegex(read("SKILL.md"), r"(?m)^#+ Step \d", "no numbered, mandatory workflow")
+        self.assertIn("There is no mandatory first call and no fixed playbook", read("SKILL.md"))
+
+    def test_card_vocabulary_matches_what_the_code_prints(self) -> None:
+        skill = read("SKILL.md")
+        today = date(2026, 12, 9)
+        stale = digital_oracle.make_card("x", "src", "Old", 1.0, "%", "2026-10-01", delta_7d=0.5, today=today)
+        self.assertTrue(stale.summary_line.startswith("[STALE]"))
+        flat = digital_oracle.make_card("x", "src", "Quiet", 4.997, "%", "2026-12-08", delta_7d=-0.001, today=today)
+        self.assertEqual(flat.direction, "flat")
+        bare = digital_oracle.make_card("x", "src", "Live quote", 3.25, "USD", "2026-12-09", today=today)
+        self.assertIn("trend n/a", bare.summary_line)
+        self.assertIn("as of 2026-12-09", bare.summary_line)
+        result = snapshots_module.SnapshotResult(topic="t", title="T", question="Q", generated_at="now",
+                                                 errors={"kalshi": "HTTP 403"})
+        self.assertIn("UNAVAILABLE", result.to_prompt())
+        for token in ("`[STALE]`", "`trend n/a`", "`UNAVAILABLE`", "`as of YYYY-MM-DD`",
+                      f"`{cards_module.RISING}` / `{cards_module.FALLING}` / `{cards_module.FLAT}`"):
+            with self.subTest(token=token):
+                self.assertIn(token, skill)
+
+    def test_data_honesty_rules_are_stated(self) -> None:
+        skill = read("SKILL.md")
+        for rule in (
+            "## Data honesty",
+            "Never fill the gap with a remembered or estimated number",
+            "never present it as the current reading",
+            "No trend words and no inferred direction",
+            "never as zero",
+            "No arithmetic by eye",
+            "Use the word as printed",
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, skill)
+
+    def test_report_contract_is_complete(self) -> None:
+        skill = read("SKILL.md")
+        report = skill.split("## The report", 1)[1]
+        for part in ("**Bottom line.**", "**Evidence table.**", "**Key divergences.**",
+                     "**Falsification triggers.**", "**Gaps and caveats.**"):
+            with self.subTest(part=part):
+                self.assertIn(part, report)
+        self.assertIn("| Signal | Reading | As of | Fresh | Tier | What it prices |", report)
+        self.assertIn("| Watch | Now | Trigger | If it hits |", report)
+        self.assertIn("implied probability", report)
+        self.assertIn("user's language", report)
+        self.assertIn("## Cross-market divergence", skill)
+        self.assertIn("Don't read news. Read market prices.", skill)
+
+    def test_references_are_linked_not_copied(self) -> None:
+        skill = read("SKILL.md")
+        self.assertIn("(references/providers.md)", skill)
+        self.assertIn("(references/symbols.md)", skill)
+        self.assertNotRegex(skill, r"Query\([a-z_]+=.*Query\([a-z_]+=.*Query\(",
+                            "query-object walkthroughs belong in references/providers.md")
 
 
 class PackagingTests(unittest.TestCase):
@@ -353,10 +728,68 @@ class CliAndTopicDocTests(unittest.TestCase):
             ["snapshot", "ai_bubble", "--json"],
             ["snapshot", "ai_bubble", "--prompt"],
             ["smoke", "--only", "fred", "--strict", "--json"],
+            ["smoke", "--strict", "--allow-blocked", "--jobs", "4", "--check-timeout", "45", "--summary", "ledger.md"],
             ["smoke", "--list"],
         ):
             with self.subTest(argv=argv):
                 parser.parse_args(argv)  # argparse exits on an unknown flag
+
+    def test_every_smoke_command_in_the_readmes_parses(self) -> None:
+        from digital_oracle import cli
+
+        parser = cli.build_parser()
+        checked = 0
+        for name in ("README.md", "README.zh-CN.md"):
+            for line in "\n".join(BASH_BLOCK.findall(read(name))).splitlines():
+                if not line.startswith("digital-oracle "):
+                    continue
+                checked += 1
+                with self.subTest(doc=name, command=line):
+                    parser.parse_args(line.split("#")[0].split()[1:])
+        self.assertGreaterEqual(checked, 16)
+
+    def test_readmes_explain_every_smoke_status(self) -> None:
+        from digital_oracle import smoke
+
+        self.assertEqual(len(smoke.SEVERITY), 8)
+        for name in ("README.md", "README.zh-CN.md"):
+            text = read(name)
+            for status in smoke.SEVERITY:
+                with self.subTest(doc=name, status=status):
+                    self.assertRegex(text, rf"(?m)^\| `{status}` \| \S")
+            for flag in ("--allow-blocked", "--jobs", "--check-timeout", "--summary"):
+                with self.subTest(doc=name, flag=flag):
+                    self.assertIn(f"`{flag}", text)
+
+    def test_readme_regression_counts_match_the_runner(self) -> None:
+        """"N end-to-end questions, M live calls" is a claim about a script; count the script."""
+        scenarios, calls = regression_scenarios()
+        self.assertGreaterEqual(scenarios, 15)
+        self.assertIn(f"# {scenarios} end-to-end questions, {calls} live calls", read("README.md"))
+        self.assertIn(f"# {scenarios} 个端到端问题，{calls} 次在线调用", read("README.zh-CN.md"))
+        for name in ("README.md", "README.zh-CN.md"):
+            with self.subTest(doc=name):
+                self.assertNotRegex(read(name), r"11 end-to-end questions|95 live calls|11 个端到端问题|95 次在线调用")
+
+    def test_regression_runner_exercises_the_v12_sources(self) -> None:
+        runner = read("scripts/regression_runner.py")
+        used = set(re.findall(r"sig\.(\w+_signal)\(", runner))
+        self.assertGreaterEqual(len(used), 18, "the card scenarios should cover nearly every signal factory")
+        self.assertLessEqual(used, signal_factories(), "the runner calls a factory that does not exist")
+
+    def test_readmes_describe_the_same_method_as_the_skill(self) -> None:
+        """The old six-step playbook must not survive in the READMEs after SKILL.md dropped it."""
+        english, chinese = read("README.md"), read("README.zh-CN.md")
+        for phrase in ("Falsification triggers", "Key divergences", "| Signal | Reading | As of | Fresh | Tier |",
+                       "signal atlas", "never a required first step"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, english)
+        for phrase in ("证伪触发条件", "关键分歧", "| 信号 | 读数 | 数据日期 | 新鲜度 | 层级 |", "信号地图", "不是必须的第一步"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, chinese)
+        for name, text in (("README.md", english), ("README.zh-CN.md", chinese)):
+            with self.subTest(doc=name):
+                self.assertNotRegex(text, r"signal menus?|信号菜单|Signals to monitor|需要盯的信号|### Layer 1|### 第一层")
 
     def test_readme_topic_tables_match_list_topics(self) -> None:
         expected = self.topic_ids()
@@ -406,6 +839,62 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, text)
         self.assertEqual(text.count("digital-oracle smoke --"), 1, "run the live smoke once and reuse its exit code")
+
+    def smoke_command(self) -> list[str]:
+        """The one ``digital-oracle smoke`` invocation in the workflow, as argv."""
+        text = read(self.SMOKE)
+        start = text.index("digital-oracle smoke --")
+        command = text[start:text.index("\n", start)].rstrip("\\ ")
+        return command.split()[1:]
+
+    def test_live_smoke_command_is_valid_and_tolerates_the_runner_network(self) -> None:
+        from digital_oracle import cli
+
+        argv = self.smoke_command()
+        args = cli.build_parser().parse_args(argv)  # argparse exits on an unknown flag
+        self.assertTrue(args.strict, "a broken, stale or drifting source must turn the job red")
+        self.assertTrue(args.allow_blocked, "a datacenter block must not")
+        self.assertTrue(args.json)
+        self.assertGreaterEqual(args.jobs, 2)
+        self.assertIsNotNone(args.check_timeout)
+        self.assertLessEqual(args.check_timeout, 60, "one hung endpoint must not eat the job's time budget")
+        self.assertEqual(args.summary, "smoke-summary.md")
+
+    def test_live_smoke_publishes_the_ledger_and_fails_last(self) -> None:
+        text = read(self.SMOKE)
+        self.assertIn('cat smoke-summary.md >> "$GITHUB_STEP_SUMMARY"', text)
+        self.assertIn("${PIPESTATUS[0]}", text, "the exit code must be the smoke's, not tee's")
+        self.assertIn("tee smoke-table.txt", text, "progress has to reach the log while the run is going")
+        for artifact in ("smoke-report.json", "smoke-table.txt", "smoke-summary.md"):
+            with self.subTest(artifact=artifact):
+                self.assertIn(f"            {artifact}\n", text)
+        upload = text.index("actions/upload-artifact")
+        self.assertLess(text.index("id: smoke"), upload)
+        self.assertLess(upload, text.index("exit 1"), "upload the report before failing the job")
+        self.assertIn("if: always()", text)
+        self.assertIn("steps.smoke.outputs.exit_code != '0'", text)
+        timeout = re.search(r"timeout-minutes: (\d+)", text)
+        assert timeout is not None
+        self.assertLessEqual(int(timeout.group(1)), 30)
+
+    def test_readme_badges_point_at_the_real_workflows(self) -> None:
+        names = {}
+        for path in (self.CI, self.SMOKE):
+            match = re.search(r"(?m)^name: (.+)$", read(path))
+            assert match is not None
+            names[Path(path).name] = match.group(1).strip()
+        self.assertEqual(names, {"ci.yml": "Tests (CI)", "live-smoke.yml": "Nightly Live Sources"})
+        base = f"https://github.com/{REPO_SLUG}/actions/workflows"
+        for doc in ("README.md", "README.zh-CN.md"):
+            head = "\n".join(read(doc).splitlines()[:14])
+            for filename, label in names.items():
+                badge = f"[![{label}]({base}/{filename}/badge.svg?branch=main)]({base}/{filename})"
+                with self.subTest(doc=doc, workflow=filename):
+                    self.assertIn(badge, head, "the badge belongs in the header, labelled like its workflow")
+                    self.assertTrue((ROOT / ".github" / "workflows" / filename).is_file())
+            self.assertLess(head.index("ci.yml/badge.svg"), head.index("live-smoke.yml/badge.svg"))
+            self.assertLess(head.index("live-smoke.yml/badge.svg"), head.index("img.shields.io"),
+                            "live status first, static badges after")
 
 
 class LinkTests(unittest.TestCase):

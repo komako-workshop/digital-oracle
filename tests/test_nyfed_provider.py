@@ -206,6 +206,26 @@ class ReferenceRateTests(unittest.TestCase):
         with self.assertRaises(HttpClientError):
             NyFedProvider(FakeJsonClient({})).get_reference_rates()
 
+    def test_bad_answers_are_not_cached(self) -> None:
+        """A malformed or hollow answer must not be replayed for the ten-minute TTL."""
+        hollow = {"refRates": [row for row in LATEST_RATES["refRates"] if row["type"] == "OBFR"]}
+        for bad in ({}, {"refRates": None}, hollow):
+            with self.subTest(bad=bad):
+                client = FakeJsonClient({LATEST_URL: bad})
+                provider = NyFedProvider(client, cache=TTLCache())
+                with self.assertRaises(ProviderParseError):
+                    provider.get_reference_rates()
+                self.assertEqual(provider.cache.stats()["entries"], 0)
+
+                client.answers[LATEST_URL] = LATEST_RATES
+                self.assertIn("SOFR", provider.get_reference_rates())
+                self.assertEqual(len(client.calls), 2)
+
+    def test_cached_rates_cannot_be_edited_by_a_caller(self) -> None:
+        provider = NyFedProvider(FakeJsonClient({LATEST_URL: LATEST_RATES}), cache=TTLCache())
+        provider.get_reference_rates().clear()
+        self.assertIn("SOFR", provider.get_reference_rates())
+
 
 class RateHistoryTests(unittest.TestCase):
     SOFR_URL = f"{NYFED_API_URL}/rates/secured/sofr/search.json"
@@ -244,6 +264,18 @@ class RateHistoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             NyFedProvider(client).get_rate_history("LIBOR")
         self.assertEqual(client.calls, [])
+
+    def test_empty_history_is_not_cached(self) -> None:
+        client = FakeJsonClient({self.SOFR_URL: {"refRates": []}})
+        provider = NyFedProvider(client, cache=TTLCache())
+        with mock.patch.object(nyfed_module, "date", FixedDate):
+            with self.assertRaises(ProviderParseError):
+                provider.get_rate_history("SOFR")
+            client.answers[self.SOFR_URL] = self.HISTORY
+            first = provider.get_rate_history("SOFR")
+            first.clear()  # the caller's list, not the cached one
+            self.assertEqual(len(provider.get_rate_history("SOFR")), 4)
+        self.assertEqual(len(client.calls), 2)
 
     def test_empty_history_raises(self) -> None:
         with self.assertRaises(ProviderParseError) as caught:
@@ -384,6 +416,23 @@ class FacilityTests(unittest.TestCase):
             with self.subTest(payload=payload):
                 with self.assertRaises(ProviderParseError):
                     NyFedProvider(FakeJsonClient({REPO_URL: payload})).get_standing_repo()
+
+    def test_bad_answers_are_not_cached(self) -> None:
+        """An empty or malformed operations answer is retried, not served from cache."""
+        for bad in ({}, {"repo": {"operations": None}}, {"repo": {"operations": []}}):
+            with self.subTest(bad=bad):
+                client = FakeJsonClient({REPO_URL: bad})
+                provider = NyFedProvider(client, cache=TTLCache())
+                with self.assertRaises(ProviderParseError):
+                    provider.get_reverse_repo()
+                self.assertEqual(provider.cache.stats()["entries"], 0)
+
+                client.answers[REPO_URL] = MIXED_OPERATIONS
+                self.assertEqual(provider.get_reverse_repo().facility, "ON RRP")
+                self.assertEqual(len(client.calls), 2)
+                # The good answer is what gets cached.
+                provider.get_reverse_repo()
+                self.assertEqual(len(client.calls), 2)
 
 
 if __name__ == "__main__":

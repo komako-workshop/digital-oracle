@@ -689,6 +689,8 @@ usage means private repo is stressed. SOFR printing above the top of the Fed's
 target range, or a widening `tail_spread_bp`, is the same story in price form.
 Amounts are US dollars (not millions). Rates publish the morning after the
 date they describe; facility results publish the same day.
+Answers are cached for ten minutes once they have parsed; a malformed or empty
+answer raises `ProviderParseError` and is never cached.
 
 ## FiscalDataProvider
 
@@ -723,6 +725,8 @@ The Daily Treasury Statement lags one to two business days. `term` matches the
 *original* term, so a "9-Year 11-Month" reopening counts as a 10-year auction.
 `kinds` also accepts `"TIPS"`, `"FRN"` and `"Bill"`. Auction results come from
 TreasuryDirect rather than FiscalData's own auction dataset, which lags by days.
+Parsed answers are cached for thirty minutes; an error body or a list with no
+auction in it raises `ProviderParseError` and is never cached.
 
 ## HyperliquidProvider
 
@@ -972,10 +976,81 @@ card = series_card("hy_oas", "FRED BAMLH0A0HYM2", hy.title, hy.observations, hy.
 print(format_cards_for_prompt([card]))
 ```
 
+### Signal factories
+
+`snapshot()` is built from factories in `digital_oracle.signals`. Use them
+directly to assemble your own deck: each factory returns a callable that takes
+a `SignalSources` and gives back a `SignalOutput` (`.cards`, `.series`, `.notes`).
+
+```python
+from digital_oracle import SignalSources, cards, format_cards_for_prompt, gather
+from digital_oracle import signals as sig
+
+sources = SignalSources()                    # builds each provider once and shares its cache
+picks = {
+    "fed_path": sig.fed_path_signal(),
+    "credit": sig.fred_signal("BAMLH0A0HYM2"),
+    "tga": sig.tga_signal(),
+    "rrp": sig.nyfed_liquidity_signal(),
+    "fed_assets": sig.fred_signal("WALCL", card=False),     # an input series only, no card
+}
+result = gather({label: (lambda fn=fn: fn(sources)) for label, fn in picks.items()}, timeout_seconds=75)
+
+deck = [card for output in result.results.values() for card in output.cards]
+series = {key: obs for output in result.results.values() for key, obs in output.series.items()}
+liquidity = cards.net_liquidity_card(
+    series.get("treasury:tga", ()), series.get("nyfed:rrp", ()), series.get("fred:WALCL")
+)
+print(format_cards_for_prompt(deck + ([liquidity] if liquidity else [])))
+# result.errors -> {label: exception} for whatever did not arrive
+```
+
+| Factory | Cards it returns | Series it stores |
+|---------|------------------|------------------|
+| `fred_signal(series_id, *, card=True)` | One whitelisted FRED series | `fred:<ID>` |
+| `yahoo_signal(symbol, title, *, unit="USD", card=True, note="")` | Daily closes of any Yahoo symbol, over plain HTTP (no `yfinance`) | `yahoo:<SYMBOL>` |
+| `fed_path_signal(*, horizons=(3, 6, 12))` | Implied Fed funds rate 3, 6 and 12 months out, anchored to EFFR | — |
+| `nyfed_liquidity_signal()` | ON RRP, SRF, EFFR, SOFR | `nyfed:rrp`, `nyfed:effr` |
+| `tga_signal()` | Treasury General Account balance | `treasury:tga` |
+| `auction_signal(term)` | Bid-to-cover of the latest auction of `term` (`"2Y"`, `"10Y"`, `"30Y"`) | — |
+| `cboe_volatility_signal(*, indexes=("VIX", "SKEW", "VVIX"))` | One card per index | `cboe:<INDEX>`, always including `cboe:VIX` and `cboe:VIX3M` |
+| `cboe_put_call_signal()` | Equity put/call ratio (one session, no trend) | — |
+| `cboe_vx_futures_signal()` | VIX futures M2 over M1, in percent | — |
+| `cftc_tff_signal(market)` | Leveraged-funds net position in a financial future (`"ES"`, `"NQ"`, `"ZT"`, `"DX"`, …) | — |
+| `cftc_cot_signal(commodity)` | Managed-money net position in a commodity (`"GOLD"`, `"CRUDE OIL"`) | — |
+| `finra_short_signal(ticker)` | Short-sale volume ratio of one US ticker | — |
+| `form4_signal(ticker, *, filings=10)` | Insider open-market net dollars over the last `filings` Form 4s | — |
+| `fear_greed_signal()` | CNN Fear & Greed index | — |
+| `polymarket_signal(query, *, label=None, max_markets=1)` | The most-traded open contract(s) matching `query`, with the 7d / 30d probability change | — |
+| `kalshi_signal(series_ticker, *, label)` | The most-traded open market of a Kalshi series | — |
+| `hyperliquid_funding_signal(coins=("BTC", "ETH", "SOL"))` | Cross-venue average funding per coin (live, no trend) | — |
+| `hyperliquid_perp_signal(name, *, title=None)` | Mark price of one perpetual (`"BTC"`, `"NVDA"`, `"GOLD"`) | — |
+| `stablecoin_signal()` | Total USD stablecoin supply with net mint / burn | — |
+| `defi_tvl_signal(chain=None)` | DeFi TVL, all chains or one | — |
+| `gpu_spot_signal(models=("H100", "A100", "RTX 4090"))` | Median rental ask per model and venue (live, no trend) | — |
+| `china_macro_signal()` | CGB 10Y, yuan fixing, CNH−CNY spread, iron ore, rebar, margin balance | `china:cgb10y` |
+
+`polymarket_signal` takes whatever the search ranks first among contracts the
+market is still undecided on, so read the card's title before quoting it: a
+loose query can return a neighbouring question.
+
+Derived cards are pure functions in `digital_oracle.cards` over those series
+(each returns `None` when an input is empty): `curve_2s10s_card(spread)`,
+`breakeven_inflation_card(breakeven)`, `real_yield_card(real_yield)`,
+`hy_oas_card(oas)`, `vix_term_structure_card(vix, vix3m)`,
+`copper_gold_card(copper, gold)`, `gold_silver_card(gold, silver)`,
+`hyg_ief_card(hyg, ief)`, `cn_us_10y_spread_card(china_10y, us_10y)`,
+`net_liquidity_card(tga_usd, rrp_usd, fed_assets_usd=None)` and the general
+`ratio_card(card_id, title, numerator, denominator, *, source)`.
+
+### Card fields
+
 `SignalCard` fields: `id`, `source`, `title`, `latest`, `unit`, `as_of`,
 `stale`, `delta_7d`, `delta_30d`, `direction`, `context`, `summary_line`.
 
 - `direction` is `rising`, `falling`, `flat` or `unknown` (no change available).
+  It describes the 7-day change, or the 30-day change when the source has no
+  7-day one (monthly series); quote `delta_30d` itself for the longer trend.
   The deadband is 0.02 for units in percent or percentage points, 2 for `bp`,
   and 0.5% of the level otherwise; override it with `deadband=`.
 - `stale` is `True` when `as_of` is missing or older than `max_age_days`
@@ -1024,8 +1099,11 @@ HTTP 429 / 502 / 503 / 504 up to three times with backoff.
 ## Unavailable and legacy
 
 - **`CMEFedWatchProvider`** — CME's bot protection rejects automated clients, so
-  `get_probabilities()` raises `ProviderError`. Use `FedFundsFuturesProvider`
-  for the market-implied rate path, or Kalshi `KXFED` for per-meeting contracts.
+  `get_probabilities()` raises `ProviderError`, and the message names both
+  replacements: `FedFundsFuturesProvider().get_fed_rate_path()` for the
+  market-implied rate path, and Kalshi `KXFED`
+  (`KalshiProvider().list_markets(KalshiMarketQuery(series_ticker="KXFED"))`)
+  for per-meeting contracts.
 - **`StooqProvider`** — kept for backward compatibility. It maps old Stooq-style
   symbols (`spy.us`, `xauusd`, `cl.c`) onto `YahooPriceProvider`; new code should
   call `YahooPriceProvider` directly.

@@ -42,8 +42,11 @@ class CMEFedWatchProvider(SignalProvider):
     **Not usable in practice.** CME fronts this endpoint with bot protection
     that rejects automated clients (HTTP 403/404 from every host tested). The
     class is kept for API compatibility and for callers who inject their own
-    ``http_client``; for the market-implied rate path use Kalshi instead::
+    ``http_client``. Two working sources price the same thing::
 
+        # the implied policy rate per month, and the cuts / hikes priced
+        FedFundsFuturesProvider().get_fed_rate_path()
+        # per-meeting contracts: the probability of each rate outcome
         KalshiProvider().list_markets(KalshiMarketQuery(series_ticker="KXFED"))
     """
 
@@ -61,8 +64,9 @@ class CMEFedWatchProvider(SignalProvider):
             status = f"HTTP {exc.status}" if exc.status else "no response"
             raise ProviderError(
                 f"CME FedWatch is unavailable ({status}): CME blocks automated clients. "
-                "Use Kalshi instead: KalshiProvider().list_markets("
-                'KalshiMarketQuery(series_ticker="KXFED"))'
+                "Use FedFundsFuturesProvider().get_fed_rate_path() for the implied rate "
+                "path (cuts / hikes priced), or KalshiProvider().list_markets("
+                'KalshiMarketQuery(series_ticker="KXFED")) for per-meeting odds'
             ) from exc
 
         meetings_raw = self._extract_meetings(data)

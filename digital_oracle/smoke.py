@@ -7,6 +7,8 @@ Use it to find out which data sources are healthy *right now, from this host*.
     digital-oracle smoke --only kalshi        # one provider (repeatable)
     digital-oracle smoke --json               # JSON on stdout, table on stderr
     digital-oracle smoke --strict             # exit 1 on any non-PASS
+    digital-oracle smoke --strict --allow-blocked --jobs 4 --check-timeout 45 --summary ledger.md
+                                              # the nightly CI form, see below
     python3 scripts/live_smoke.py             # same thing, from a checkout
 
 Each check is classified as one of:
@@ -19,8 +21,21 @@ Each check is classified as one of:
     RATE-LIMITED  HTTP 429 or an explicit throttle / CAPTCHA response
     GEO-BLOCKED   HTTP 401 / 403 / 451, or an upstream that refuses automated
                   clients — blocked by region or bot protection
-    FAIL          anything else (timeout, DNS, 5xx, unexpected exception)
+    UNREACHABLE   no HTTP answer at all: timeout, connection reset, DNS. From a
+                  datacenter address this is usually a silent block; from your
+                  own network it means the host is down
+    FAIL          anything else (HTTP 404 / 5xx, unexpected exception)
     SKIPPED       optional dependency (yfinance) is not installed
+
+A check that needs the result of an earlier one (an order book needs a market
+from the listing) takes that earlier check's status when it did not pass, so a
+blocked listing is not followed by a row of false SCHEMA-DRIFT.
+
+GEO-BLOCKED, RATE-LIMITED and UNREACHABLE describe the network the smoke ran
+from, not the code. ``--allow-blocked`` keeps them out of the ``--strict`` exit
+code — for runners on datacenter addresses — while STALE, SCHEMA-DRIFT and FAIL
+still fail the run, and so does a run in which fewer than half the checks pass
+(a network that blocks most sources proves nothing either way).
 
 A check only passes when its validator returns no complaint, so "200 OK with
 every price field empty" is reported as SCHEMA-DRIFT rather than PASS, and a
@@ -35,12 +50,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import socket
+import ssl
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, TextIO, Union
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from . import (
     BisCreditGapQuery,
@@ -92,6 +113,7 @@ from . import (
     YieldCurveQuery,
     snapshot,
 )
+from .http import HttpClientError
 from .providers.base import ProviderParseError
 from .providers.cftc import TFF_MARKETS
 from .providers.fred import FRED_SERIES
@@ -101,20 +123,66 @@ STALE = "STALE"
 FAIL = "FAIL"
 RATE_LIMITED = "RATE-LIMITED"
 GEO_BLOCKED = "GEO-BLOCKED"
+UNREACHABLE = "UNREACHABLE"
 SCHEMA_DRIFT = "SCHEMA-DRIFT"
 SKIPPED = "SKIPPED"
 
 #: Providers known to be blocked upstream; reported, but not a --strict failure.
 EXPECTED_BLOCKED = {"cme_fedwatch"}
 
+#: Statuses that describe the network the smoke ran from, not the provider's
+#: code. ``--allow-blocked`` keeps them out of the exit code.
+NETWORK_STATUSES = frozenset({GEO_BLOCKED, RATE_LIMITED, UNREACHABLE})
+
+#: With ``--allow-blocked`` a run must still prove something: at least this
+#: share of the checks that ran has to pass.
+MIN_PASS_SHARE = 0.5
+
 
 class Hollow(Exception):
     """Raised by a validator when a response parsed but carries no usable data."""
 
 
+class MissingPrerequisite(Hollow):
+    """A check could not run because an earlier check did not hand it an input.
+
+    ``origin`` is the ``method`` of that earlier check. If it did not pass, the
+    dependent check takes its status; if it passed and still left nothing, the
+    payload was hollow and the usual SCHEMA-DRIFT applies.
+    """
+
+    def __init__(self, message: str, origin: str) -> None:
+        super().__init__(message)
+        self.origin = origin
+
+
+class CheckTimeout(Exception):
+    """A check ran past ``--check-timeout`` and was abandoned."""
+
+
+class UpstreamUnavailable(Exception):
+    """A composite check came up short only because its upstreams did not answer.
+
+    Carries the network status to report, so a snapshot starved by a blocked
+    source reads as that block instead of as SCHEMA-DRIFT.
+    """
+
+    def __init__(self, message: str, status: str) -> None:
+        super().__init__(message)
+        self.smoke_status = status
+
+
 def need(condition: object, message: str) -> None:
     if not condition:
         raise Hollow(message)
+
+
+def need_from(state: dict[str, Any], key: str, origin: str, message: str) -> Any:
+    """``state[key]``, which the earlier check ``origin`` was meant to leave behind."""
+    value = state.get(key)
+    if not value:
+        raise MissingPrerequisite(message, origin)
+    return value
 
 
 @dataclass
@@ -203,9 +271,56 @@ def _http_status(exc: BaseException) -> int | None:
     return None
 
 
+#: Raised when a connection never produced an HTTP answer.
+_TRANSPORT_ERRORS = (TimeoutError, ConnectionError, socket.gaierror, ssl.SSLError)
+
+
+def _never_answered(exc: BaseException) -> bool:
+    """True when the failure is the transport's: timeout, reset, refused, DNS, TLS."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (CheckTimeout, *_TRANSPORT_ERRORS)):
+            return True
+        if isinstance(current, URLError) and not isinstance(current, HTTPError):
+            return True
+        # The shared client's wording for "every attempt died before a status line".
+        if isinstance(current, HttpClientError) and current.status is None and str(current).startswith("request failed ("):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+_UNREACHABLE_WORDING = (
+    "timeouterror", "timed out", "connectionerror", "connection reset", "connection refused",
+    "connection aborted", "remote end closed", "urlerror", "gaierror", "name or service not known",
+    "temporary failure in name resolution", "checktimeout",
+)
+
+
+def network_status_of(message: str) -> str | None:
+    """The network status an error *message* describes, or ``None`` if it reads like a real fault.
+
+    For errors that only survive as text (``SnapshotResult.errors``).
+    """
+    text = message.lower()
+    found = re.search(r"\bhttp (\d{3})\b", text)
+    code = int(found.group(1)) if found else None
+    if code == 429 or "captcha" in text or "rate limit" in text or "too many requests" in text:
+        return RATE_LIMITED
+    if code in (401, 403, 451) or "blocks automated clients" in text:
+        return GEO_BLOCKED
+    if code is None and any(marker in text for marker in _UNREACHABLE_WORDING):
+        return UNREACHABLE
+    return None
+
+
 def classify(exc: BaseException) -> str:
     if isinstance(exc, ImportError):
         return SKIPPED
+    if isinstance(exc, UpstreamUnavailable):
+        return exc.smoke_status
     if isinstance(exc, (Hollow, ProviderParseError)):
         return SCHEMA_DRIFT
     status = _http_status(exc)
@@ -214,6 +329,8 @@ def classify(exc: BaseException) -> str:
         return RATE_LIMITED
     if status in (401, 403, 451) or "blocks automated clients" in text:
         return GEO_BLOCKED
+    if status is None and _never_answered(exc):
+        return UNREACHABLE
     return FAIL
 
 
@@ -256,14 +373,14 @@ def build_checks() -> list[Check]:
         return f"{len(events)} events matching 'bitcoin'"
 
     def pm_get() -> str:
-        need(state.get("pm_slug"), "no slug from list_events")
-        event = PolymarketProvider().get_event(state["pm_slug"])
+        slug = need_from(state, "pm_slug", "list_events", "no slug from list_events")
+        event = PolymarketProvider().get_event(slug)
         need(event is not None, "event lookup by slug returned None")
         return f"{event.slug[:40]} ({len(event.markets)} markets)"
 
     def pm_book() -> str:
-        need(state.get("pm_token"), "no token id from list_events")
-        book = PolymarketProvider().get_order_book(state["pm_token"])
+        token = need_from(state, "pm_token", "list_events", "no token id from list_events")
+        book = PolymarketProvider().get_order_book(token)
         need(book.bids or book.asks, "order book is empty on both sides")
         return f"bid={book.best_bid} ask={book.best_ask}"
 
@@ -302,20 +419,20 @@ def build_checks() -> list[Check]:
         return f"{len(markets)} markets; {top.ticker} yes={top.yes_probability:.2f}"
 
     def kalshi_market() -> str:
-        need(state.get("kalshi_ticker"), "no ticker from list_markets")
-        market = KalshiProvider().get_market(state["kalshi_ticker"])
+        ticker = need_from(state, "kalshi_ticker", "list_markets", "no ticker from list_markets")
+        market = KalshiProvider().get_market(ticker)
         need(market.yes_probability is not None, "market has no yes price")
         return f"{market.ticker} yes={market.yes_probability:.2f} vol={market.volume}"
 
     def kalshi_event() -> str:
-        need(state.get("kalshi_event"), "no event ticker from list_markets")
-        event = KalshiProvider().get_event(state["kalshi_event"])
+        event_ticker = need_from(state, "kalshi_event", "list_markets", "no event ticker from list_markets")
+        event = KalshiProvider().get_event(event_ticker)
         need(event.markets, "event has no markets")
         return f"{event.event_ticker}: {event.title[:36]!r} ({len(event.markets)} markets)"
 
     def kalshi_book() -> str:
-        need(state.get("kalshi_ticker"), "no ticker from list_markets")
-        book = KalshiProvider().get_order_book(state["kalshi_ticker"])
+        ticker = need_from(state, "kalshi_ticker", "list_markets", "no ticker from list_markets")
+        book = KalshiProvider().get_order_book(ticker)
         need(book.yes_bids or book.no_bids, "order book is empty on both sides")
         for level in (*book.yes_bids, *book.no_bids):
             need(0.0 <= level.price <= 1.0, f"order level price out of range: {level.price}")
@@ -488,8 +605,8 @@ def build_checks() -> list[Check]:
         return f"{len(exp.expirations)} expirations; using {state['yf_expiry']}"
 
     def yf_chain() -> str:
-        need(state.get("yf_expiry"), "no expiration from get_expirations")
-        chain = YFinanceProvider().get_chain(OptionsChainQuery(ticker="SPY", expiration=state["yf_expiry"]))
+        expiry = need_from(state, "yf_expiry", "get_expirations", "no expiration from get_expirations")
+        chain = YFinanceProvider().get_chain(OptionsChainQuery(ticker="SPY", expiration=expiry))
         need(chain.calls and chain.puts, "chain has no contracts")
         need(chain.underlying_price, "underlying price missing")
         return f"SPY {chain.expiration}: {len(chain.calls)}C/{len(chain.puts)}P, ATM IV {chain.atm_iv}"
@@ -581,8 +698,8 @@ def build_checks() -> list[Check]:
         )
 
     def kalshi_candles() -> CheckResult:
-        need(state.get("kalshi_ticker"), "no ticker from list_markets")
-        history = KalshiProvider().get_candlesticks(state["kalshi_ticker"])
+        ticker = need_from(state, "kalshi_ticker", "list_markets", "no ticker from list_markets")
+        history = KalshiProvider().get_candlesticks(ticker)
         need(history.candles, "no candlesticks returned")
         need(history.latest_probability is not None, "no candle carries a probability")
         need(0.0 <= history.latest_probability <= 1.0, "probability outside 0-1")
@@ -904,8 +1021,16 @@ def build_checks() -> list[Check]:
     # ── Preset snapshot (cards layer end to end) ─────────────────
     def snapshot_recession() -> str:
         result = snapshot("recession")
-        need(len(result.cards) >= 4, f"only {len(result.cards)} cards; errors {result.errors}")
-        need(result.derived_cards, f"no derived cards; errors {result.errors}")
+        if len(result.cards) < 4 or not result.derived_cards:
+            problem = (
+                f"only {len(result.cards)} cards + {len(result.derived_cards)} derived; "
+                f"errors {result.errors}"
+            )
+            # Starved by sources that did not answer: report that, not a parse fault.
+            causes = [network_status_of(message) for message in result.errors.values()]
+            if causes and all(causes):
+                raise UpstreamUnavailable(problem, min(causes, key=SEVERITY.index))
+            raise Hollow(problem)
         stale = [card.id for card in result.stale_cards]
         return (
             f"{len(result.cards)} cards + {len(result.derived_cards)} derived in {result.elapsed_seconds:.1f}s; "
@@ -918,34 +1043,120 @@ def build_checks() -> list[Check]:
     return checks
 
 
-def run_checks(checks: list[Check], *, quiet: bool = False, stream: TextIO | None = None) -> list[Outcome]:
-    outcomes: list[Outcome] = []
-    for check in checks:
-        started = time.monotonic()
-        as_of: str | None = None
+def _execute(check: Check, timeout: float | None) -> CheckResult:
+    """Run one check, abandoning it after ``timeout`` seconds when one is set."""
+    if not timeout or timeout <= 0:
+        return check.run()
+    box: dict[str, Any] = {}
+
+    def target() -> None:
         try:
-            status, detail, as_of = judge(check.run())
+            box["value"] = check.run()
+        except BaseException as exc:  # noqa: BLE001 — re-raised in the caller's thread
+            box["error"] = exc
+
+    worker = threading.Thread(target=target, name=f"smoke-{check.provider}", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise CheckTimeout(f"no result after {timeout:g}s; check abandoned")
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def _endpoint(method: str) -> str:
+    """``get_series(DGS10)`` and ``get_series(SOFR)`` are one endpoint: ``get_series``."""
+    return method.split("(", 1)[0].strip()
+
+
+def _run_one(check: Check, earlier: list[Outcome], timeout: float | None) -> Outcome:
+    """Run ``check``; ``earlier`` holds the outcomes of the same provider so far."""
+    started = time.monotonic()
+    as_of: str | None = None
+    # An endpoint that just timed out is not probed again for every symbol:
+    # fourteen FRED series against a host that never answers is fifteen minutes.
+    dead = next(
+        (o for o in earlier if o.status == UNREACHABLE and _endpoint(o.method) == _endpoint(check.method)),
+        None,
+    )
+    if dead is not None:
+        status, detail = UNREACHABLE, f"not run: {dead.method} got no answer from the same endpoint"
+    else:
+        try:
+            status, detail, as_of = judge(_execute(check, timeout))
+        except MissingPrerequisite as exc:
+            origin = next((o for o in earlier if o.method == exc.origin), None)
+            if origin is not None and origin.status != PASS:
+                status, detail = origin.status, f"not run: needs {exc.origin}, which was {origin.status}"
+            else:
+                status, detail = SCHEMA_DRIFT, f"Hollow: {exc}"
         except Exception as exc:  # noqa: BLE001 — every failure is a data point here
             status = classify(exc)
             code = _http_status(exc)
             detail = f"{type(exc).__name__}: {exc}"
             if code is not None:
                 detail = f"HTTP {code} — {detail}"
-        elapsed = time.monotonic() - started
-        outcomes.append(
-            Outcome(check.provider, check.method, status, " ".join(detail.split())[:190], elapsed, as_of)
-        )
-        if not quiet:
-            print(
-                f"  {status:<13} {check.provider:<13} {check.method:<34} {elapsed:5.1f}s  {outcomes[-1].detail}",
-                file=stream if stream is not None else sys.stdout,
-                flush=True,
-            )
-    return outcomes
+    return Outcome(
+        check.provider, check.method, status, " ".join(detail.split())[:190], time.monotonic() - started, as_of
+    )
 
 
-#: Worst first: the provider summary shows each provider's worst check.
-SEVERITY = [FAIL, SCHEMA_DRIFT, GEO_BLOCKED, RATE_LIMITED, STALE, SKIPPED, PASS]
+def run_checks(
+    checks: list[Check],
+    *,
+    quiet: bool = False,
+    stream: TextIO | None = None,
+    jobs: int = 1,
+    check_timeout: float | None = None,
+) -> list[Outcome]:
+    """Run every check and return the outcomes in the order the checks were given.
+
+    ``jobs`` > 1 runs providers side by side; the checks of one provider always
+    run in order on one thread, because later ones reuse what earlier ones found.
+    ``check_timeout`` abandons a check that has produced nothing after that long.
+    """
+    out = stream if stream is not None else sys.stdout
+    outcomes: list[Outcome | None] = [None] * len(checks)
+    by_provider: dict[str, list[Outcome]] = {}
+    lock = threading.Lock()
+
+    def record(index: int, check: Check) -> None:
+        with lock:
+            earlier = list(by_provider.setdefault(check.provider, []))
+        outcome = _run_one(check, earlier, check_timeout)
+        with lock:
+            by_provider[check.provider].append(outcome)
+            outcomes[index] = outcome
+            if not quiet:
+                print(
+                    f"  {outcome.status:<13} {check.provider:<13} {check.method:<34} "
+                    f"{outcome.seconds:5.1f}s  {outcome.detail}",
+                    file=out,
+                    flush=True,
+                )
+
+    if jobs <= 1:
+        for index, check in enumerate(checks):
+            record(index, check)
+    else:
+        groups: dict[str, list[tuple[int, Check]]] = {}
+        for index, check in enumerate(checks):
+            groups.setdefault(check.provider, []).append((index, check))
+
+        def run_group(items: list[tuple[int, Check]]) -> None:
+            for index, check in items:
+                record(index, check)
+
+        with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="smoke") as pool:
+            for future in [pool.submit(run_group, items) for items in groups.values()]:
+                future.result()
+    return [outcome for outcome in outcomes if outcome is not None]
+
+
+#: Worst first: the provider summary shows each provider's worst check. The
+#: three that mean "the code or the feed is broken" outrank the network ones.
+SEVERITY = [FAIL, SCHEMA_DRIFT, STALE, GEO_BLOCKED, UNREACHABLE, RATE_LIMITED, SKIPPED, PASS]
 
 
 def summarize(outcomes: list[Outcome]) -> list[dict[str, Any]]:
@@ -969,10 +1180,175 @@ def summarize(outcomes: list[Outcome]) -> list[dict[str, Any]]:
     return rows
 
 
+@dataclass
+class Verdict:
+    """What a run adds up to under ``--strict``."""
+
+    #: Checks that fail a strict run.
+    failing: list[Outcome]
+    #: Non-passing checks that do not: the expected CME block, and with
+    #: ``--allow-blocked`` everything in :data:`NETWORK_STATUSES`.
+    tolerated: list[Outcome]
+    passed: int
+    ran: int  # checks that were not SKIPPED
+    allow_blocked: bool
+
+    #: Checks blocked everywhere by design (``EXPECTED_BLOCKED``); they say
+    #: nothing about this network, so they stay out of the pass share.
+    expected_blocked: int = 0
+
+    @property
+    def pass_share(self) -> float:
+        judged = self.ran - self.expected_blocked
+        return self.passed / judged if judged > 0 else 1.0
+
+    @property
+    def starved(self) -> bool:
+        """Too few checks passed for a tolerant run to mean anything."""
+        return self.allow_blocked and self.pass_share < MIN_PASS_SHARE
+
+    @property
+    def healthy(self) -> bool:
+        return not self.failing and not self.starved
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "healthy": self.healthy,
+            "allow_blocked": self.allow_blocked,
+            "passed": self.passed,
+            "ran": self.ran,
+            "starved": self.starved,
+            "failing": [f"{o.provider}.{o.method}" for o in self.failing],
+            "tolerated": [f"{o.provider}.{o.method}" for o in self.tolerated],
+        }
+
+
+def weigh(outcomes: list[Outcome], *, allow_blocked: bool = False) -> Verdict:
+    """Sort the non-passing checks into the ones that fail ``--strict`` and the ones that do not."""
+    failing: list[Outcome] = []
+    tolerated: list[Outcome] = []
+    expected_blocked = 0
+    for outcome in outcomes:
+        if outcome.status in (PASS, SKIPPED):
+            continue
+        expected = outcome.provider in EXPECTED_BLOCKED and outcome.status == GEO_BLOCKED
+        expected_blocked += expected
+        if expected or (allow_blocked and outcome.status in NETWORK_STATUSES):
+            tolerated.append(outcome)
+        else:
+            failing.append(outcome)
+    ran = [outcome for outcome in outcomes if outcome.status != SKIPPED]
+    return Verdict(
+        failing=failing,
+        tolerated=tolerated,
+        passed=sum(1 for outcome in ran if outcome.status == PASS),
+        ran=len(ran),
+        allow_blocked=allow_blocked,
+        expected_blocked=expected_blocked,
+    )
+
+
+_LEDGER_ORDER = [PASS, STALE, SCHEMA_DRIFT, FAIL, GEO_BLOCKED, UNREACHABLE, RATE_LIMITED, SKIPPED]
+_LEDGER_ICON = {
+    PASS: "✅", STALE: "⏳", SCHEMA_DRIFT: "🧩", FAIL: "❌",
+    GEO_BLOCKED: "🚫", UNREACHABLE: "🔌", RATE_LIMITED: "🐢", SKIPPED: "➖",
+}
+
+
+def _cell(text: object) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def render_ledger(outcomes: list[Outcome], verdict: Verdict, *, strict: bool = True) -> str:
+    """The run as Markdown: one bill of PASS / STALE / GEO-BLOCKED / FAIL, then the detail.
+
+    Written for a CI job summary, so the first screen answers "is anything
+    actually broken?" without opening the report.
+    """
+    rows = summarize(outcomes)
+    counts: dict[str, int] = {}
+    for outcome in outcomes:
+        counts[outcome.status] = counts.get(outcome.status, 0) + 1
+
+    if verdict.failing:
+        headline = f"🔴 {len(verdict.failing)} check(s) need attention"
+    elif verdict.starved:
+        headline = f"🔴 only {verdict.passed} of {verdict.ran} checks passed: this network blocks too much to judge from"
+    elif any(outcome.provider not in EXPECTED_BLOCKED for outcome in verdict.tolerated):
+        headline = "🟢 healthy, with sources blocked on this network"
+    else:
+        headline = "🟢 healthy"
+
+    def counts_against(status: str) -> str:
+        if status in (PASS, SKIPPED):
+            return "—"
+        if not strict:
+            return "no (report only)"
+        if status in NETWORK_STATUSES and verdict.allow_blocked:
+            return "no: this runner's network"
+        return "**yes**"
+
+    lines = [
+        f"## Live smoke: {headline}",
+        "",
+        f"**{verdict.passed} of {verdict.ran} checks PASS** across {len(rows)} providers · "
+        f"{len(verdict.failing)} fail the run · {len(verdict.tolerated)} tolerated",
+        "",
+        "| Status | Checks | Fails the run |",
+        "|---|---:|---|",
+    ]
+    lines += [
+        f"| {_LEDGER_ICON[status]} {status} | {counts.get(status, 0)} | {counts_against(status)} |"
+        for status in _LEDGER_ORDER
+    ]
+
+    def detail_table(title: str, items: list[Outcome], empty: str) -> list[str]:
+        block = ["", f"### {title}", ""]
+        if not items:
+            return [*block, empty]
+        block += ["| Provider | Check | Status | Detail |", "|---|---|---|---|"]
+        block += [
+            f"| {o.provider} | `{_cell(o.method)}` | {_LEDGER_ICON[o.status]} {o.status} | {_cell(o.detail)} |"
+            for o in items
+        ]
+        return block
+
+    lines += detail_table("Needs attention", verdict.failing, "Nothing. No check failed the run.")
+    if verdict.tolerated:
+        lines += detail_table(
+            "Tolerated: blocked or unreachable from this network",
+            verdict.tolerated,
+            "",
+        )
+        lines += [
+            "",
+            "These describe where the smoke ran, not the code: `cme_fedwatch` is blocked everywhere, "
+            "and datacenter addresses are refused or left hanging by some sources that answer a home connection.",
+        ]
+    lines += ["", "### Providers", "", "| Provider | Status | Passed | Newest data |", "|---|---|---:|---|"]
+    lines += [
+        f"| {row['provider']} | {_LEDGER_ICON[row['status']]} {row['status']} | "
+        f"{row['passed']}/{row['checks']} | {row['latest_data'] or '—'} |"
+        for row in rows
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--only", action="append", default=[], metavar="PROVIDER", help="run only this provider (repeatable)")
     parser.add_argument("--json", action="store_true", help="print results as JSON on stdout (the table moves to stderr)")
     parser.add_argument("--strict", action="store_true", help="exit 1 if any check is not PASS/SKIPPED")
+    parser.add_argument(
+        "--allow-blocked", action="store_true",
+        help="with --strict: GEO-BLOCKED, RATE-LIMITED and UNREACHABLE do not fail the run "
+             "(for datacenter runners); STALE, SCHEMA-DRIFT and FAIL still do",
+    )
+    parser.add_argument("--jobs", type=int, default=1, metavar="N", help="run N providers side by side (default: 1)")
+    parser.add_argument(
+        "--check-timeout", type=float, default=None, metavar="SECONDS",
+        help="abandon a check that has produced nothing after this long (reported as UNREACHABLE)",
+    )
+    parser.add_argument("--summary", metavar="FILE", help="also write the run as a Markdown ledger to FILE")
     parser.add_argument("--list", action="store_true", help="list provider names and exit")
 
 
@@ -994,10 +1370,17 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser | None = None)
     # With --json, stdout carries the JSON document alone (pipeable to jq);
     # the human-readable progress table moves to stderr.
     as_json = bool(getattr(args, "json", False))
+    strict = bool(getattr(args, "strict", False))
+    allow_blocked = bool(getattr(args, "allow_blocked", False))
     out = sys.stderr if as_json else sys.stdout
 
     print(f"digital-oracle live smoke test — {len(checks)} checks\n", file=out)
-    outcomes = run_checks(checks, stream=out)
+    outcomes = run_checks(
+        checks,
+        stream=out,
+        jobs=max(1, int(getattr(args, "jobs", 1) or 1)),
+        check_timeout=getattr(args, "check_timeout", None),
+    )
 
     print("\nProvider summary", file=out)
     rows = summarize(outcomes)
@@ -1015,16 +1398,40 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser | None = None)
         file=out,
     )
 
-    if as_json:
-        print(json.dumps({"providers": rows, "checks": [outcome.__dict__ for outcome in outcomes]}, indent=2, ensure_ascii=False))
+    verdict = weigh(outcomes, allow_blocked=allow_blocked)
+    if strict:
+        if verdict.failing:
+            names = ", ".join(f"{o.provider}.{o.method} ({o.status})" for o in verdict.failing[:8])
+            more = f" and {len(verdict.failing) - 8} more" if len(verdict.failing) > 8 else ""
+            print(f"Verdict: FAILED — {len(verdict.failing)} check(s) fail the run: {names}{more}", file=out)
+        elif verdict.starved:
+            print(
+                f"Verdict: FAILED — only {verdict.passed} of {verdict.ran} checks passed; "
+                "this network blocks too many sources to judge from",
+                file=out,
+            )
+        else:
+            tolerated = f"; {len(verdict.tolerated)} tolerated" if verdict.tolerated else ""
+            print(f"Verdict: OK — nothing fails the run{tolerated}", file=out)
 
-    bad = [
-        o
-        for o in outcomes
-        if o.status not in (PASS, SKIPPED)
-        and not (o.provider in EXPECTED_BLOCKED and o.status == GEO_BLOCKED)
-    ]
-    return 1 if (args.strict and bad) else 0
+    summary_path = getattr(args, "summary", None)
+    if summary_path:
+        Path(summary_path).write_text(render_ledger(outcomes, verdict, strict=strict), encoding="utf-8")
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "providers": rows,
+                    "checks": [outcome.__dict__ for outcome in outcomes],
+                    "verdict": {**verdict.to_dict(), "totals": dict(sorted(counts.items()))},
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+
+    return 1 if (strict and not verdict.healthy) else 0
 
 
 def main(argv: list[str] | None = None) -> int:

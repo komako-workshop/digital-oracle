@@ -1,4 +1,4 @@
-name: CI
+name: Tests (CI)
 
 # Offline only: byte-compile, the unit tests, and a check that the package
 # installs and its command starts. No network calls, no secrets.

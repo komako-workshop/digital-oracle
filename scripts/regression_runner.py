@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Regression runner: fetch the full signal set for real prediction questions.
 
-Each scenario mirrors what the skill does in Step 4 — one ``gather()`` call
-across several providers — against live upstreams. A call can end three ways:
+Each scenario mirrors what the skill does for a real question — one
+``gather()`` call across several sources — against live upstreams. Scenarios
+1-11 call the providers directly; 12-15 go through the signal factories, so
+they also exercise the card layer SKILL.md tells an agent to quote from. A
+call can end three ways:
 
     ok      returned data
     empty   returned without error but carried nothing (wrong ticker, no market)
@@ -17,7 +20,8 @@ Usage:
     python3 scripts/regression_runner.py 4          # run one
     python3 scripts/regression_runner.py all        # run everything
 
-Needs ``yfinance`` for the price-history and options tasks.
+Needs ``yfinance`` for the price-history and options tasks of scenarios 1-11;
+scenarios 12-15 run on the standard library alone.
 """
 from __future__ import annotations
 
@@ -42,6 +46,8 @@ from digital_oracle import (  # noqa: E402
     OptionsChainQuery,
     PolymarketProvider, PolymarketEventQuery,
     PriceHistoryQuery,
+    SignalCard,
+    SignalSources,
     USTreasuryProvider,
     WebSearchProvider,
     WorldBankProvider, WorldBankQuery,
@@ -49,6 +55,7 @@ from digital_oracle import (  # noqa: E402
     YahooPriceProvider,
     gather,
 )
+from digital_oracle import signals as sig  # noqa: E402
 
 YEAR = date.today().year
 
@@ -86,6 +93,14 @@ eastmoney = EastmoneyProvider()
 
 def price(symbol: str, limit: int = 30):
     return lambda: yahoo.get_history(PriceHistoryQuery(symbol=symbol, limit=limit))
+
+
+sources = SignalSources()  # one set of providers (and caches) for every card scenario
+
+
+def cards_of(factory):
+    """Run one signal factory; the task's value is its list of signal cards."""
+    return lambda: factory(sources).cards
 
 
 def _is_empty(val) -> bool:
@@ -132,6 +147,10 @@ def run_test(name: str, tasks: dict) -> dict:
 
 def _summarize(key: str, val) -> str:
     """Create a one-line summary of any result type."""
+    if isinstance(val, list) and val and isinstance(val[0], SignalCard):
+        flags = sum(card.stale for card in val)
+        stale = f", {flags} STALE" if flags else ""
+        return f"{len(val)} card(s){stale}: {val[0].summary_line[:120]}"
     if val is None:
         return "None"
     t = type(val).__name__
@@ -332,6 +351,55 @@ TESTS[11] = ("Is institutional money flowing into Kweichow Moutai (600519)?", {
     "yahoo_cross_check": price("600519.SS"),
     "fxi": price("FXI"),
     "usdcny": price("USDCNY=X"),
+})
+
+# ── v1.2 sources, through the signal factories (standard library only) ──
+
+TESTS[12] = ("How many Fed cuts are priced, and is dollar liquidity tightening?", {
+    "fed_path": cards_of(sig.fed_path_signal()),
+    "kalshi_fed": cards_of(sig.kalshi_signal("KXFED", label="Kalshi Fed funds")),
+    "pm_fed": cards_of(sig.polymarket_signal("Fed decision", label="Fed market", max_markets=2)),
+    "funding": cards_of(sig.nyfed_liquidity_signal()),
+    "tga": cards_of(sig.tga_signal()),
+    "auction_10y": cards_of(sig.auction_signal("10Y")),
+    "curve": cards_of(sig.fred_signal("T10Y2Y")),
+    "breakeven": cards_of(sig.fred_signal("T10YIE")),
+    "real_yield": cards_of(sig.fred_signal("DFII10")),
+    "positioning_2y": cards_of(sig.cftc_tff_signal("ZT")),
+})
+
+TESTS[13] = ("Is AI compute in a glut while NVDA is priced for perfection?", {
+    "gpu_spot": cards_of(sig.gpu_spot_signal()),
+    "nvda": cards_of(sig.yahoo_signal("NVDA", "NVIDIA share price")),
+    "nvda_perp": cards_of(sig.hyperliquid_perp_signal("NVDA")),
+    "nvda_short": cards_of(sig.finra_short_signal("NVDA")),
+    "nvda_insiders": cards_of(sig.form4_signal("NVDA")),
+    "nasdaq_positioning": cards_of(sig.cftc_tff_signal("NQ")),
+    "volatility": cards_of(sig.cboe_volatility_signal(indexes=("VIX", "SKEW"))),
+    "put_call": cards_of(sig.cboe_put_call_signal()),
+    "credit": cards_of(sig.fred_signal("BAMLH0A0HYM2")),
+    "pm_ai": cards_of(sig.polymarket_signal("AI bubble", label="AI market")),
+})
+
+TESTS[14] = ("Is crypto rallying on leverage or on new money?", {
+    "btc": cards_of(sig.yahoo_signal("BTC-USD", "Bitcoin spot")),
+    "funding": cards_of(sig.hyperliquid_funding_signal(("BTC", "ETH", "SOL"))),
+    "btc_perp": cards_of(sig.hyperliquid_perp_signal("BTC")),
+    "stablecoins": cards_of(sig.stablecoin_signal()),
+    "tvl": cards_of(sig.defi_tvl_signal()),
+    "cme_positioning": cards_of(sig.cftc_tff_signal("BTC")),
+    "vx_futures": cards_of(sig.cboe_vx_futures_signal()),
+    "fear_greed": cards_of(sig.fear_greed_signal()),
+    "pm_btc": cards_of(sig.polymarket_signal("What price will Bitcoin hit", label="Bitcoin market")),
+})
+
+TESTS[15] = ("What are China's own markets pricing?", {
+    "china": cards_of(sig.china_macro_signal()),
+    "ust_10y": cards_of(sig.fred_signal("DGS10")),
+    "copper": cards_of(sig.yahoo_signal("HG=F", "Copper futures (front month)")),
+    "gold_positioning": cards_of(sig.cftc_cot_signal("GOLD")),
+    "fxi": cards_of(sig.yahoo_signal("FXI", "China large-cap ETF (FXI)")),
+    "hang_seng": cards_of(sig.yahoo_signal("^HSI", "Hang Seng index", unit="pts")),
 })
 
 
