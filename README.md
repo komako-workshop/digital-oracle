@@ -1,5 +1,13 @@
 **English** | [中文](README.zh-CN.md)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">
+    <img src="assets/logo-badge.svg" width="104" height="104" alt="Digital Oracle logo: an eye whose pupil is a green candlestick">
+  </picture>
+</p>
+
 # Digital Oracle 📈
 
 **An Agent Skill that answers "what are the odds?" from market prices instead of opinions.**
@@ -329,8 +337,8 @@ The live smoke tells you in one run which sources work from *your* network. Run 
 | `SCHEMA-DRIFT` | The upstream answered, but the payload no longer parses or is hollow ("200 OK with every price empty") |
 | `RATE-LIMITED` | HTTP 429, or an explicit throttle or CAPTCHA page |
 | `GEO-BLOCKED` | HTTP 401 / 403 / 451, or an upstream that refuses automated clients |
-| `UNREACHABLE` | No HTTP answer at all: timeout, connection reset, DNS. From a datacenter address this is usually a silent block; from your own network it means the host is down |
-| `FAIL` | Anything else: HTTP 404 or 5xx, an unexpected exception |
+| `UNREACHABLE` | No usable answer from the origin: timeout, connection reset, DNS, or a gateway answering HTTP 502 / 503 / 504 after the client's retries. From a datacenter address this is usually a silent block; from your own network it means the host is down |
+| `FAIL` | Anything else: HTTP 404 or 500, an unexpected exception |
 | `SKIPPED` | The optional dependency (`yfinance`) is not installed |
 
 `--strict` exits 1 when any check is not `PASS` or `SKIPPED`. The one exception is `cme_fedwatch`, which is expected to be `GEO-BLOCKED` and is probed only so that a change is noticed. In the 2026-12-09 run from a US residential network every check passed apart from that expected block.

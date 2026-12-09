@@ -14,7 +14,10 @@ name: Nightly Live Sources
 #           hanging while answering a home connection. On the first run here
 #           (2026-12-09) 83 of 99 checks passed and the only casualty was FRED,
 #           whose chart CSV never answers a datacenter address; cme_fedwatch is
-#           blocked everywhere and is always tolerated.
+#           blocked everywhere and is always tolerated. UNREACHABLE also covers
+#           a gateway answering HTTP 502 / 503 / 504 after the client's retries
+#           (Eastmoney's sector-flow host does that to this runner): the proxy
+#           replied, the origin did not. HTTP 500 and 404 are still FAIL.
 #
 # Either way the job summary carries the full ledger (PASS / STALE /
 # SCHEMA-DRIFT / FAIL / GEO-BLOCKED / UNREACHABLE / RATE-LIMITED / SKIPPED,

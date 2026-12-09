@@ -212,11 +212,45 @@ class ClassifyTests(unittest.TestCase):
         for exc in (
             http_error(500), http_error(404), ValueError("bad"), KeyError("field"), RuntimeError("boom"),
             ProviderError("upstream broke"), HttpClientError("invalid json payload: https://x", url="u"),
-            HttpClientError("request failed (HTTP 502 Bad Gateway): https://x", status=502, url="u"),
+            HttpClientError("request failed (HTTP 500 Internal Server Error): https://x", status=500, url="u"),
+            http_error(501), http_error(400), http_error(410),
             FileNotFoundError("no such file"),
         ):
             with self.subTest(exc=type(exc).__name__):
                 self.assertEqual(classify(exc), FAIL)
+
+    def test_gateway_errors_are_unreachable(self) -> None:
+        """502 / 503 / 504: the proxy answered, the origin did not. That is the runner's network."""
+        self.assertEqual(smoke.GATEWAY_STATUSES, {502, 503, 504})
+        eastmoney = HttpClientError(
+            "request failed (HTTP 502 Bad Gateway): "
+            "https://push2.eastmoney.com/api/qt/clist/get?fid=f62&po=1&pz=10",
+            status=502, url="u",
+        )  # eastmoney.list_sector_fund_flow on a GitHub-hosted runner, 2026-12-09
+        self.assertEqual(classify(eastmoney), UNREACHABLE)
+        for code in (502, 503, 504):
+            with self.subTest(code=code):
+                self.assertEqual(classify(http_error(code)), UNREACHABLE)
+                self.assertEqual(classify(HttpClientError("request failed", status=code, url="u")), UNREACHABLE)
+
+    def test_gateway_errors_are_found_through_the_exception_chain(self) -> None:
+        try:
+            try:
+                raise http_error(502)
+            except HTTPError as inner:
+                raise ProviderError("Eastmoney sector flow failed") from inner
+        except ProviderError as outer:
+            self.assertEqual(classify(outer), UNREACHABLE)
+
+    def test_throttling_and_drift_still_win_over_a_gateway_status(self) -> None:
+        self.assertEqual(classify(HttpClientError("rate limit exceeded", status=503, url="u")), RATE_LIMITED)
+        try:
+            try:
+                raise http_error(502)
+            except HTTPError as inner:
+                raise ProviderParseError("HTML error page instead of JSON") from inner
+        except ProviderParseError as outer:
+            self.assertEqual(classify(outer), SCHEMA_DRIFT)
 
     def test_no_http_answer_at_all_is_unreachable(self) -> None:
         """Timeouts, resets and DNS failures say where the smoke ran, not what broke."""
@@ -266,6 +300,9 @@ class ClassifyTests(unittest.TestCase):
             "ProviderError: CME blocks automated clients": GEO_BLOCKED,
             "HttpClientError: request failed (HTTP 429 Too Many Requests): https://x": RATE_LIMITED,
             "RuntimeError: CAPTCHA page returned": RATE_LIMITED,
+            "HttpClientError: request failed (HTTP 502 Bad Gateway): https://push2.eastmoney.com/x": UNREACHABLE,
+            "HttpClientError: request failed (HTTP 503 Service Unavailable): https://x": UNREACHABLE,
+            "HttpClientError: request failed (HTTP 504 Gateway Timeout): https://x": UNREACHABLE,
             "HttpClientError: request failed (HTTP 500 Internal Server Error): https://x": None,
             "HttpClientError: request failed (HTTP 404 Not Found): https://x": None,
             "ProviderParseError: expected a list": None,
@@ -729,6 +766,39 @@ class UnreachableEndpointTests(unittest.TestCase):
                     Check("fred", "get_series(SOFR)", returning("ok")),
                 ])
                 self.assertEqual(outcomes[1].status, PASS)
+
+    def test_a_gateway_error_is_unreachable_but_the_endpoint_is_probed_again(self) -> None:
+        """A 502 comes back at once and may clear, so it must not silence its siblings."""
+        calls: list[str] = []
+
+        def flow(name: str, exc: BaseException | None = None):
+            def run() -> str:
+                calls.append(name)
+                if exc is not None:
+                    raise exc
+                return f"{name} ok"
+
+            return run
+
+        outcomes = run_pinned([
+            Check("eastmoney", "list_sector_fund_flow(industry)", flow("industry", http_error(502))),
+            Check("eastmoney", "list_sector_fund_flow(concept)", flow("concept")),
+            Check("eastmoney", "get_quote", flow("quote", http_error(504))),
+        ])
+        self.assertEqual([o.status for o in outcomes], [UNREACHABLE, PASS, UNREACHABLE])
+        self.assertEqual(calls, ["industry", "concept", "quote"])
+        self.assertTrue(outcomes[0].detail.startswith("HTTP 502 — HTTPError:"))
+
+    def test_a_gateway_error_does_not_fail_the_nightly_run(self) -> None:
+        checks = [Check("ok", f"m{index}", returning("fine")) for index in range(8)]
+        checks.append(Check("eastmoney", "list_sector_fund_flow", raising(http_error(502))))
+        outcomes = run_pinned(checks)
+        self.assertTrue(smoke.weigh(outcomes, allow_blocked=True).healthy)
+        self.assertFalse(smoke.weigh(outcomes).healthy, "plain --strict still reports it")
+        code, _ = run_cli(checks, "--strict", "--allow-blocked")
+        self.assertEqual(code, 0)
+        code, _ = run_cli([*checks, Check("x", "broken", raising(http_error(500)))], "--strict", "--allow-blocked")
+        self.assertEqual(code, 1, "an HTTP 500 is the origin failing and still turns the run red")
 
     def test_check_timeout_abandons_a_hung_check(self) -> None:
         release = threading.Event()

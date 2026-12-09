@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="#F0FDF4" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Digital Oracle">
+  <title>Digital Oracle</title>
+  <path d="M4 32C12 23.5 20.5 14 32 14C43.5 14 52 23.5 60 32C52 40.5 43.5 50 32 50C20.5 50 12 40.5 4 32Z"/>
+  <path d="M32 20V44" stroke="#22C55E" stroke-width="3.6"/>
+  <rect x="26" y="26.5" width="12" height="14" rx="1.8" fill="#22C55E" stroke="none"/>
+</svg>

@@ -21,10 +21,12 @@ Each check is classified as one of:
     RATE-LIMITED  HTTP 429 or an explicit throttle / CAPTCHA response
     GEO-BLOCKED   HTTP 401 / 403 / 451, or an upstream that refuses automated
                   clients — blocked by region or bot protection
-    UNREACHABLE   no HTTP answer at all: timeout, connection reset, DNS. From a
-                  datacenter address this is usually a silent block; from your
-                  own network it means the host is down
-    FAIL          anything else (HTTP 404 / 5xx, unexpected exception)
+    UNREACHABLE   no usable answer from the origin: timeout, connection reset,
+                  DNS, or a gateway in front of it answering HTTP 502 / 503 /
+                  504 after the client's retries. From a datacenter address
+                  this is usually a silent block; from your own network it
+                  means the host is down
+    FAIL          anything else (HTTP 404 / 500, unexpected exception)
     SKIPPED       optional dependency (yfinance) is not installed
 
 A check that needs the result of an earlier one (an order book needs a market
@@ -271,6 +273,14 @@ def _http_status(exc: BaseException) -> int | None:
     return None
 
 
+#: Gateway answers: the proxy or CDN in front of the origin replied, the origin
+#: did not. The shared client has already retried these three times, so what is
+#: left is an upstream that is down or refusing this network (Eastmoney's
+#: sector-flow host answers a GitHub-hosted runner with 502 and a home
+#: connection with data) — the same thing a timeout says, one hop later.
+#: HTTP 500 is not in the set: that is the origin itself failing on our request.
+GATEWAY_STATUSES = frozenset({502, 503, 504})
+
 #: Raised when a connection never produced an HTTP answer.
 _TRANSPORT_ERRORS = (TimeoutError, ConnectionError, socket.gaierror, ssl.SSLError)
 
@@ -311,6 +321,8 @@ def network_status_of(message: str) -> str | None:
         return RATE_LIMITED
     if code in (401, 403, 451) or "blocks automated clients" in text:
         return GEO_BLOCKED
+    if code in GATEWAY_STATUSES:
+        return UNREACHABLE
     if code is None and any(marker in text for marker in _UNREACHABLE_WORDING):
         return UNREACHABLE
     return None
@@ -329,6 +341,8 @@ def classify(exc: BaseException) -> str:
         return RATE_LIMITED
     if status in (401, 403, 451) or "blocks automated clients" in text:
         return GEO_BLOCKED
+    if status in GATEWAY_STATUSES:
+        return UNREACHABLE
     if status is None and _never_answered(exc):
         return UNREACHABLE
     return FAIL
@@ -1076,8 +1090,14 @@ def _run_one(check: Check, earlier: list[Outcome], timeout: float | None) -> Out
     as_of: str | None = None
     # An endpoint that just timed out is not probed again for every symbol:
     # fourteen FRED series against a host that never answers is fifteen minutes.
+    # A gateway error is different: it comes back at once and may clear on the
+    # next call, so those endpoints are probed again.
     dead = next(
-        (o for o in earlier if o.status == UNREACHABLE and _endpoint(o.method) == _endpoint(check.method)),
+        (
+            o for o in earlier
+            if o.status == UNREACHABLE and not o.detail.startswith("HTTP ")
+            and _endpoint(o.method) == _endpoint(check.method)
+        ),
         None,
     )
     if dead is not None:

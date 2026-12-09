@@ -886,7 +886,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(names, {"ci.yml": "Tests (CI)", "live-smoke.yml": "Nightly Live Sources"})
         base = f"https://github.com/{REPO_SLUG}/actions/workflows"
         for doc in ("README.md", "README.zh-CN.md"):
-            head = "\n".join(read(doc).splitlines()[:14])
+            # Language switch, logo block, title, tagline, badges.
+            head = "\n".join(read(doc).splitlines()[:22])
             for filename, label in names.items():
                 badge = f"[![{label}]({base}/{filename}/badge.svg?branch=main)]({base}/{filename})"
                 with self.subTest(doc=doc, workflow=filename):
@@ -895,6 +896,45 @@ class WorkflowTests(unittest.TestCase):
             self.assertLess(head.index("ci.yml/badge.svg"), head.index("live-smoke.yml/badge.svg"))
             self.assertLess(head.index("live-smoke.yml/badge.svg"), head.index("img.shields.io"),
                             "live status first, static badges after")
+
+
+class LogoTests(unittest.TestCase):
+    """The brand mark: an eye whose pupil is a green candlestick."""
+
+    #: file → the colour of the eye outline in that variant.
+    VARIANTS = {"assets/logo.svg": "#111827", "assets/logo-dark.svg": "#F0FDF4", "assets/logo-badge.svg": "#F0FDF4"}
+    EYE = "M4 32C12 23.5 20.5 14 32 14C43.5 14 52 23.5 60 32C52 40.5 43.5 50 32 50C20.5 50 12 40.5 4 32Z"
+
+    def test_every_variant_is_the_same_mark(self) -> None:
+        from xml.etree import ElementTree
+
+        for path, outline in self.VARIANTS.items():
+            with self.subTest(path=path):
+                text = read(path)
+                root = ElementTree.fromstring(text)
+                self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+                self.assertEqual(root.get("viewBox"), "0 0 64 64")
+                self.assertIn(self.EYE, text)
+                self.assertIn('d="M32 20V44" stroke="#22C55E"', text, "the wick is green")
+                self.assertIn('fill="#22C55E" stroke="none"', text, "the candle body is green")
+                self.assertIn(f'stroke="{outline}"', text)
+                self.assertNotIn("currentColor", text, "an <img> has no text colour to inherit: it renders black")
+                self.assertNotIn("<script", text.lower())
+
+    def test_badge_variant_carries_its_own_background(self) -> None:
+        self.assertIn('<rect width="64" height="64" rx="14" fill="#07120D"/>', read("assets/logo-badge.svg"))
+        for path in ("assets/logo.svg", "assets/logo-dark.svg"):
+            self.assertNotIn("#07120D", read(path), "the bare mark is transparent")
+
+    def test_readmes_show_the_logo_for_both_github_themes(self) -> None:
+        for doc in ("README.md", "README.zh-CN.md"):
+            head = "\n".join(read(doc).splitlines()[:12])
+            with self.subTest(doc=doc):
+                self.assertIn('<source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">', head)
+                self.assertIn('<source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">', head)
+                # The fallback has its own dark tile, so it reads on any background.
+                self.assertRegex(head, r'<img src="assets/logo-badge\.svg"[^>]* alt="[^"]+">')
+                self.assertLess(head.index("<picture>"), head.index("# Digital Oracle"), "logo above the title")
 
 
 class LinkTests(unittest.TestCase):

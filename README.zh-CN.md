@@ -1,5 +1,13 @@
 [English](README.md) | **中文**
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">
+    <img src="assets/logo-badge.svg" width="104" height="104" alt="Digital Oracle 标志：一只以绿色阳线为瞳孔的眼睛">
+  </picture>
+</p>
+
 # Digital Oracle 📈
 
 **让 AI Agent 用市场价格、而不是观点，来回答「概率是多少」的开源 Skill。**
@@ -331,8 +339,8 @@ python3 scripts/regression_runner.py all   # 15 个端到端问题，130 次在�
 | `SCHEMA-DRIFT` | 上游有响应，但内容解析不了或是空壳（「200 OK，价格字段全空」） |
 | `RATE-LIMITED` | HTTP 429，或明确的限流 / 验证码页面 |
 | `GEO-BLOCKED` | HTTP 401 / 403 / 451，或上游拒绝自动化客户端 |
-| `UNREACHABLE` | 完全没有收到 HTTP 响应：超时、连接被重置、DNS 失败。在机房 IP 上通常是被悄悄屏蔽；在你自己的网络上则说明对方主机挂了 |
-| `FAIL` | 其他情况：HTTP 404 或 5xx、意料之外的异常 |
+| `UNREACHABLE` | 源站没有给出可用的响应：超时、连接被重置、DNS 失败，或者客户端重试之后网关仍然返回 HTTP 502 / 503 / 504。在机房 IP 上通常是被悄悄屏蔽；在你自己的网络上则说明对方主机挂了 |
+| `FAIL` | 其他情况：HTTP 404 或 500、意料之外的异常 |
 | `SKIPPED` | 没有安装可选依赖（`yfinance`） |
 
 加 `--strict` 后，只要有一项不是 `PASS` 或 `SKIPPED`，退出码就是 1。唯一的例外是 `cme_fedwatch`：它预期就是 `GEO-BLOCKED`，保留探测只是为了在状态变化时能发现。2026-12-09 在美国家庭宽带上的那次运行，除这一项预期中的屏蔽外全部通过。
