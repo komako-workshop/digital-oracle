@@ -136,6 +136,16 @@ class ParseFredCsvTests(unittest.TestCase):
         with self.assertRaises(ProviderParseError):
             parse_fred_csv("PK\x03\x04\x14\x00\x08\x08", series_id="DGS10,DGS2")
 
+    def test_csv_module_errors_become_parse_errors(self) -> None:
+        # Python 3.10's csv module raises on NUL bytes where 3.11+ does not;
+        # force the error so every interpreter exercises the same path.
+        import csv
+
+        with mock.patch("digital_oracle.providers.fred.csv.reader", side_effect=csv.Error("line contains NUL")):
+            with self.assertRaises(ProviderParseError) as caught:
+                parse_fred_csv("observation_date,SOFR\n2026-12-08,3.91\n", series_id="SOFR")
+        self.assertIn("not CSV", str(caught.exception))
+
     def test_header_only_or_all_missing_raises(self) -> None:
         for text in ("observation_date,SOFR\n", "observation_date,SOFR\n2026-12-08,.\n"):
             with self.subTest(text=text):

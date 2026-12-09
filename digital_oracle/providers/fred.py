@@ -156,11 +156,16 @@ def parse_fred_csv(text: str, *, series_id: str) -> tuple[Observation, ...]:
     """Parse ``fredgraph.csv``. Missing observations are ``"."`` or empty."""
     if not isinstance(text, str) or not text.strip():
         raise ProviderParseError(f"empty FRED response for {series_id}")
-    reader = csv.reader(StringIO(text.lstrip("﻿")))
     try:
-        header = next(reader)
-    except StopIteration as exc:  # pragma: no cover - guarded by the emptiness check
-        raise ProviderParseError(f"empty FRED response for {series_id}") from exc
+        # Materialise first: a binary answer (several ids at once come back as
+        # a ZIP) makes the csv module raise on Python 3.10 ("line contains NUL").
+        table = list(csv.reader(StringIO(text.lstrip("﻿"))))
+    except csv.Error as exc:
+        raise ProviderParseError(f"unexpected FRED response for {series_id}: not CSV ({exc})") from exc
+    if not table:  # pragma: no cover - guarded by the emptiness check
+        raise ProviderParseError(f"empty FRED response for {series_id}")
+    reader = iter(table)
+    header = next(reader)
     if len(header) < 2 or "date" not in header[0].strip().lower():
         # A wrong id (or several ids at once) answers with HTML or a ZIP.
         raise ProviderParseError(

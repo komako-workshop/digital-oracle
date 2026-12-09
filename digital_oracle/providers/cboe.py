@@ -190,7 +190,10 @@ def parse_index_csv(text: str, *, symbol: str) -> tuple[Observation, ...]:
     """Parse a CBOE history CSV (``DATE,OPEN,HIGH,LOW,CLOSE`` or ``DATE,<SYMBOL>``)."""
     if not isinstance(text, str) or not text.strip():
         raise ProviderParseError(f"empty CBOE history for {symbol}")
-    reader = csv.reader(StringIO(text.lstrip("﻿")))
+    try:
+        reader = iter(list(csv.reader(StringIO(text.lstrip("﻿")))))
+    except csv.Error as exc:  # binary / NUL bytes raise on Python 3.10
+        raise ProviderParseError(f"unexpected CBOE history for {symbol}: not CSV ({exc})") from exc
     header = [cell.strip().upper() for cell in next(reader, [])]
     if not header or header[0] != "DATE" or len(header) < 2:
         raise ProviderParseError(f"unexpected CBOE history header for {symbol}: {header[:3]!r}")
@@ -249,7 +252,10 @@ def parse_vx_settlement(text: str, *, day: str) -> CboeVxCurve:
     """Monthly VX contracts from a settlement CSV (weeklies and minis dropped)."""
     if not isinstance(text, str):
         raise ProviderParseError("expected VX settlement CSV text")
-    reader = csv.reader(StringIO(text.lstrip("﻿")))
+    try:
+        reader = iter(list(csv.reader(StringIO(text.lstrip("﻿")))))
+    except csv.Error as exc:  # binary / NUL bytes raise on Python 3.10
+        raise ProviderParseError(f"unexpected VX settlement file for {day}: not CSV ({exc})") from exc
     header = [cell.strip().lower() for cell in next(reader, [])]
     if len(header) < 4 or header[0] != "product":
         raise ProviderParseError(f"unexpected VX settlement header: {header[:4]!r}")

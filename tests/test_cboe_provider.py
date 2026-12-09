@@ -631,5 +631,28 @@ class VxFuturesTests(unittest.TestCase):
             CboeProvider(FakeCboeClient()).get_vx_futures("yesterday")
 
 
+class BinaryAnswerTests(unittest.TestCase):
+    """A binary body must surface as ProviderParseError on every Python version."""
+
+    def test_nul_bytes_in_index_history(self) -> None:
+        with self.assertRaises(ProviderParseError):
+            cboe_module.parse_index_csv("PK\x03\x04\x14\x00\x08\x08", symbol="VIX")
+
+    def test_nul_bytes_in_vx_settlement(self) -> None:
+        with self.assertRaises(ProviderParseError):
+            parse_vx_settlement("PK\x03\x04\x14\x00\x08\x08", day="2026-12-08")
+
+    def test_csv_module_errors_become_parse_errors(self) -> None:
+        import csv
+
+        with mock.patch.object(cboe_module.csv, "reader", side_effect=csv.Error("line contains NUL")):
+            with self.assertRaises(ProviderParseError) as index_error:
+                cboe_module.parse_index_csv("DATE,CLOSE\n12/08/2026,21.83\n", symbol="VIX")
+            with self.assertRaises(ProviderParseError) as vx_error:
+                parse_vx_settlement("Product,Symbol,Expiration Date,Price\n", day="2026-12-08")
+        self.assertIn("not CSV", str(index_error.exception))
+        self.assertIn("not CSV", str(vx_error.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
