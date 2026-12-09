@@ -1,7 +1,7 @@
 # Provider API Reference
 
 Every provider is keyless. `YahooPriceProvider` and `YFinanceProvider` need the
-`yfinance` package; the other twelve use only the Python standard library.
+`yfinance` package; the other twenty-two use only the Python standard library.
 
 ```python
 from digital_oracle import (
@@ -20,6 +20,11 @@ from digital_oracle import (
     EastmoneyProvider, EastmoneyQuoteQuery, EastmoneyKlineQuery,
     EastmoneyFundFlowQuery, EastmoneySectorFlowQuery,
     WebSearchProvider, WebSearchQuery, WebPageQuery,
+    # v1.2 — these take plain arguments, no query objects
+    FredProvider, CboeProvider, NyFedProvider, FiscalDataProvider,
+    HyperliquidProvider, DefiLlamaProvider, GpuSpotProvider,
+    ChinaMacroProvider, FinraProvider, FedFundsFuturesProvider,
+    snapshot, list_topics, SignalCard, make_card, series_card, format_cards_for_prompt,
     gather, ProviderError, HttpClientError,
 )
 ```
@@ -31,8 +36,18 @@ Contents: [Polymarket](#polymarketprovider) · [Kalshi](#kalshiprovider) ·
 [SEC EDGAR](#edgarprovider) · [BIS](#bisprovider) ·
 [World Bank](#worldbankprovider) · [Fear & Greed](#feargreedprovider) ·
 [Eastmoney (A-share)](#eastmoneyprovider) · [Web search](#websearchprovider) ·
+[FRED](#fredprovider) · [Cboe](#cboeprovider) · [NY Fed](#nyfedprovider) ·
+[Treasury cash & auctions](#fiscaldataprovider) ·
+[Hyperliquid](#hyperliquidprovider) · [DefiLlama](#defillamaprovider) ·
+[GPU spot](#gpuspotprovider) · [China macro](#chinamacroprovider) ·
+[FINRA short volume](#finraprovider) · [Fed funds path](#fedfundsfuturesprovider) ·
+[Signal cards & topic snapshots](#signal-cards-and-topic-snapshots) ·
 [Running in parallel](#gather) · [Errors](#errors) ·
 [Unavailable / legacy](#unavailable-and-legacy)
+
+The ten v1.2 providers return objects that already carry `latest`-style
+values, the **data date** and `delta_7d` / `delta_30d`. Quote those; do not
+recompute them from the raw observations.
 
 ## PolymarketProvider
 
@@ -71,11 +86,23 @@ event = pm.get_event(events[0].slug)   # -> PolymarketEvent | None
 # Order book for one outcome token
 book = pm.get_order_book(token_id=event.markets[0].token_id_for("Yes"))
 # book.best_bid, book.best_ask, book.spread, book.bids, book.asks
+
+# Probability history of one outcome token: is the market moving, and which way?
+history = pm.get_price_history(event.markets[0].token_id_for("Yes"))
+# -> PolymarketPriceHistory; default interval="max", fidelity=1440 (one point per day)
+# history.latest_probability (0-1), history.latest_date
+# history.delta_7d, history.delta_30d      change in probability (0.05 = +5 points)
+# history.points, history.observations     oldest first
 ```
 
 `yes_probability` is `None` for markets whose outcomes are not Yes/No (e.g.
 team names); read `market.outcomes` instead. Discount contracts with less than
 roughly 100K USD of volume.
+
+`get_price_history` intervals are `1h`, `6h`, `1d`, `1w`, `1m`, `max`. Keep
+`max` when the 30-day change matters: `1m` starts exactly a month back and
+leaves no earlier point to compare against, so `delta_30d` comes back `None`.
+A market younger than 30 days has no `delta_30d` either.
 
 ## KalshiProvider
 
@@ -112,6 +139,14 @@ event = kalshi.get_event(markets[0].event_ticker)
 
 book = kalshi.get_order_book(markets[0].ticker, depth=10)
 # book.best_yes_bid, book.best_yes_ask, book.yes_spread, book.midpoint
+
+# Daily candlesticks: the 7d / 30d trend of one market's probability
+history = kalshi.get_candlesticks(markets[0].ticker, days=35)
+# -> KalshiPriceHistory
+# history.latest_probability (0-1), history.latest_date
+# history.delta_7d, history.delta_30d, history.total_volume (contracts)
+# history.candles -> tuple[KalshiCandle(date, probability, close, yes_bid, yes_ask,
+#                                       volume, open_interest), ...] oldest first
 ```
 
 **Common series:** `KXFED` (Fed funds rate after each meeting) · `KXRECSSNBER`
@@ -123,6 +158,12 @@ book = kalshi.get_order_book(markets[0].ticker, depth=10)
 An unknown or retired `series_ticker` returns an empty list, not an error. A
 market with no resting orders reports bid 0 / ask 1; `yes_probability` treats
 that as "no price" rather than 50%.
+
+`get_candlesticks(ticker, *, series_ticker=None, days=35, period_interval=1440)`:
+`period_interval` is the candle length in minutes and must be 1, 60 or 1440.
+The series is taken from the ticker prefix (`KXFED-27DEC-T4.25` → `KXFED`);
+pass `series_ticker=` if a market ever breaks that convention. Ask for at
+least 35 days if you want `delta_30d`.
 
 ## YahooPriceProvider
 
@@ -265,7 +306,10 @@ per business day after the close.
 
 ## CftcCotProvider
 
-CFTC Commitments of Traders (disaggregated): who holds the futures.
+CFTC Commitments of Traders: who holds the futures. Two reports — the
+disaggregated one for physical commodities (`list_reports`) and Traders in
+Financial Futures for index, rate, currency, VIX and bitcoin futures
+(`get_financial_positioning`).
 
 ```python
 cftc = CftcCotProvider()
@@ -279,6 +323,16 @@ reports = cftc.list_reports(CftcCotQuery(commodity_name="GOLD", limit=4))
 # r.other_long, r.other_short, r.other_spread
 # r.mm_net   = mm_long - mm_short
 # r.prod_net = prod_long - prod_short
+
+# Financial futures (TFF report): asset managers vs leveraged funds
+pos = cftc.get_financial_positioning("ES", weeks=8)
+# -> CftcFinancialPositioning; pos.reports newest first
+# pos.market ("ES"), pos.contract_name ("E-MINI S&P 500"), pos.report_date
+# pos.asset_mgr_net, pos.lev_money_net            contracts, long minus short
+# pos.asset_mgr_net_change(), pos.lev_money_net_change()      vs one week earlier
+# pos.lev_money_net_change(weeks=4)                           vs four reports earlier
+# pos.latest -> CftcFinancialReport: open_interest, dealer_long/short,
+#               asset_mgr_long/short, lev_money_long/short, other_long/short, dealer_net
 ```
 
 `commodity_name` is an uppercase substring match: `"GOLD"`, `"SILVER"`,
@@ -290,9 +344,17 @@ latest `limit` dates. An exact commodity match wins over a longer one
 (`"NATURAL GAS"` will not return a `NATURAL GAS LIQUIDS` contract).
 `primary_only=False` returns raw rows, one per contract.
 
-Data is as of Tuesday, published Friday; a call takes around five seconds. This
-dataset covers **physical commodities**. Financial futures (S&P 500, VIX,
-Treasuries, currencies) live in a different CFTC report and return an empty list.
+Data is as of Tuesday, published Friday; a call takes around five seconds.
+`list_reports` covers **physical commodities** only — asking it for the S&P 500
+or Treasuries returns an empty list. Use `get_financial_positioning` for those.
+
+`get_financial_positioning` markets: `ES` (E-mini S&P 500), `NQ` (Nasdaq-100),
+`ZN` (10Y Treasury note), `ZT` (2Y note), `DX` (dollar index), `6J` (yen),
+`6E` (euro), `VX` (VIX futures), `BTC` (CME bitcoin). Common aliases (`SPX`,
+`NDX`) and raw CFTC contract market codes are accepted; anything else raises
+`ValueError`. Asset managers are slow, long-biased real money; leveraged funds
+are the fast money that gets squeezed. The two moving in opposite directions
+is the signal. Results are cached for six hours.
 
 ## CoinGeckoProvider
 
@@ -320,7 +382,8 @@ pack many CoinGecko calls into one `gather()`.
 
 ## EdgarProvider
 
-SEC EDGAR: insider (Form 4) filing cadence and full-text filing search.
+SEC EDGAR: insider (Form 4) filing cadence, parsed insider trades in dollars,
+and full-text filing search.
 
 ```python
 edgar = EdgarProvider()                      # or EdgarProvider(user_email="you@example.com")
@@ -331,6 +394,16 @@ summary = edgar.get_insider_transactions(EdgarInsiderQuery(ticker="NVDA", limit=
 # summary.total_form4_count        Form 4s among the company's recent filings
 # summary.recent_form4s -> tuple[EdgarFiling, ...] newest first
 # f.filing_date, f.report_date, f.accession_number, f.primary_document
+
+# The trades inside those filings: who bought or sold, how much, at what price
+trades = edgar.get_form4_trades("NVDA", limit=10)     # one extra request per filing
+# -> EdgarForm4Summary
+# trades.total_buy_usd, trades.total_sell_usd, trades.net_usd   open-market only
+# trades.open_market_buys, trades.open_market_sales             tuple[EdgarForm4Trade, ...]
+# trades.planned_sale_share     share of sale dollars under 10b5-1 plans (0-1) | None
+# trades.latest_filing_date, trades.filings_parsed, trades.filings_failed
+# t.transaction_date, t.owner_name, t.owner_role, t.code, t.shares, t.price,
+# t.value_usd, t.is_10b5_1, t.shares_owned_after
 
 hits = edgar.search_filings(EdgarSearchQuery(
     query="artificial intelligence risk",
@@ -345,9 +418,18 @@ hits = edgar.search_filings(EdgarSearchQuery(
 ```
 
 SEC requires a contact in the User-Agent. A project default is used unless you
-pass `user_email=` or set `EDGAR_USER_EMAIL`. Form 4 results are filing
-metadata, not parsed transactions: a cluster of filings tells you insiders are
-trading, not in which direction. Share classes may be written `BRK.B` or `BRK-B`.
+pass `user_email=` or set `EDGAR_USER_EMAIL`. Share classes may be written
+`BRK.B` or `BRK-B`.
+
+`get_insider_transactions` returns filing metadata only: a cluster of filings
+tells you insiders are trading, not in which direction. `get_form4_trades`
+answers the direction. Its dollar totals count only open-market buys (SEC code
+`P`) and sales (code `S`) — grants, option exercises, tax withholding and gifts
+are returned in `trades.trades` but left out of the totals. Most executive
+selling is scheduled under 10b5-1 plans and says little; an open-market **buy**
+is the rare, strong signal. The window is the last `limit` filings, not a
+calendar period — keep `limit` modest (SEC allows 10 requests a second) and
+check `filings_failed` before trusting a total.
 
 ## BisProvider
 
@@ -500,6 +582,413 @@ many searches in one `gather()` take a few seconds each. Paywalled or
 bot-protected pages raise `ProviderError`. Prefer a structured provider whenever
 one exists: VIX, MOVE, the dollar index and TTF gas are all on `YahooPriceProvider`.
 
+## FredProvider
+
+FRED series that are prices or flows set by money — credit spreads, breakevens,
+real yields, funding rates, financial conditions — read from the keyless CSV
+behind every FRED chart.
+
+```python
+fred = FredProvider()
+
+hy = fred.get_series("BAMLH0A0HYM2")        # US high-yield OAS
+# -> FredSeries
+# hy.series_id, hy.title, hy.unit ("%"), hy.frequency ("daily"), hy.category, hy.note
+# hy.latest_value, hy.latest_date           the newest non-missing observation
+# hy.delta_7d, hy.delta_30d, hy.delta_90d   in the series' own unit (% → percentage points)
+# hy.change_vs_previous                     vs the previous print (use for weekly / monthly series)
+# hy.observations                           tuple[Observation(date, value), ...] oldest first
+# hy.history(limit=30)
+
+batch = fred.get_many(["T10YIE", "DFII10", "T10Y2Y"])   # parallel, one request each
+# -> dict[str, FredSeries]; a series that fails is left out, not raised
+catalogue = fred.list_series()                           # the whitelist, with units and notes
+```
+
+**Whitelist:** `BAMLH0A0HYM2` (high-yield OAS) · `BAMLC0A0CM` (investment-grade
+OAS) · `T10YIE` (10Y breakeven) · `T5YIFR` (5y5y forward inflation) · `DFII10`
+(10Y TIPS real yield) · `T10Y2Y` (10Y−2Y) · `SOFR` · `NFCI` (Chicago Fed
+financial conditions, weekly) · `MORTGAGE30US` (weekly) · `GDPNOW` (Atlanta Fed
+nowcast) · `SAHMREALTIME` (Sahm rule, monthly) · `DGS10`, `DGS2` · `WALCL`
+(Fed total assets, USD millions, weekly).
+
+Any other id raises `ValueError` unless you pass `allow_unlisted=True`. The
+guard is deliberate: CPI, payrolls and survey series are lagging statistics,
+not market pricing. `delta_7d` is `None` for monthly and quarterly series
+(there is no observation a week back) — use `change_vs_previous`. `GDPNOW` is
+dated by quarter start, so its date looks old while the value is current.
+OAS values are in percent (3.60 = 360 bp). Daily series post with a one-day lag.
+
+## CboeProvider
+
+Cboe volatility and tail-risk pricing: the VIX family, put/call ratios and the
+VIX futures curve.
+
+```python
+cboe = CboeProvider()
+
+vix = cboe.get_index_history("VIX")          # also VIX9D, VIX3M, VIX6M, VIX1Y, SKEW, VVIX
+# -> CboeIndexSeries
+# vix.latest_value, vix.latest_date, vix.delta_7d, vix.delta_30d
+# vix.source ("cboe", or "yahoo" when the fallback was used), vix.observations
+
+term = cboe.get_vix_term_structure()
+# -> CboeVixTermStructure
+# term.vix, term.vix3m, term.as_of
+# term.ratio (VIX / VIX3M), term.spread (VIX3M − VIX, vol points)
+# term.state: "contango" (ratio < 0.98, the calm default), "backwardation" (> 1.02, stress), "flat"
+# term.ratio_delta_7d, term.ratio_delta_30d
+
+pc = cboe.get_put_call_ratios()              # most recent published session
+# -> CboePutCallRatios: pc.date, pc.total, pc.index, pc.equity, pc.etp, pc.vix, pc.spx
+
+curve = cboe.get_vx_futures()
+# -> CboeVxCurve: curve.date, curve.contracts (CboeVxContract(symbol, expiration, settle), nearest first)
+# curve.m1, curve.m2, curve.m2_m1_spread, curve.contango_pct, curve.state
+```
+
+Reading it: equity put/call around 0.5 is complacent, above 0.9 fearful. SKEW
+near 115 is calm, above 140 means heavy crash hedging. VIX above VIX3M
+(backwardation) means the market is paying more for protection now than later —
+it happens in stress, rarely otherwise. Everything is end-of-day: the files
+for the current session fill in after the close, and both `get_put_call_ratios`
+and `get_vx_futures` walk back over weekends and holidays (`lookback_days=7`)
+unless you pass an explicit `day="YYYY-MM-DD"`. If the Cboe CDN challenges the
+request, index history falls back to Yahoo's chart endpoint
+(`allow_yahoo_fallback=True`); check `.source` when the provenance matters.
+
+## NyFedProvider
+
+New York Fed Markets API: overnight reference rates and the two facilities that
+show where dollar liquidity is pooling or running short.
+
+```python
+nyfed = NyFedProvider()
+
+rates = nyfed.get_reference_rates()          # -> dict: "EFFR", "OBFR", "SOFR", "TGCR", "BGCR"
+sofr = rates["SOFR"]
+# -> NyFedRate
+# sofr.rate (percent), sofr.date, sofr.volume_usd_bn
+# sofr.percentile_1, sofr.percentile_25, sofr.percentile_75, sofr.percentile_99
+# sofr.tail_spread_bp               99th percentile minus the rate: stress among the worst borrowers
+# rates["EFFR"].target_from, rates["EFFR"].target_to, rates["EFFR"].spread_to_target_ceiling_bp
+
+history = nyfed.get_rate_history("SOFR", days=45)   # -> list[NyFedRate], oldest first
+
+rrp = nyfed.get_reverse_repo(days=45)        # ON RRP: cash parked at the Fed
+srf = nyfed.get_standing_repo(days=45)       # SRF: banks borrowing from the Fed
+# -> NyFedFacilityUsage
+# rrp.latest_usd (US dollars), rrp.latest_date, rrp.delta_7d, rrp.delta_30d, rrp.peak_usd
+# rrp.latest_rate, rrp.latest_counterparties
+# rrp.daily_totals -> tuple[Observation, ...]; rrp.operations -> tuple[NyFedOperation, ...]
+```
+
+A draining ON RRP is liquidity flowing back into markets; near zero, the buffer
+is gone and reserves start to bite. The SRF is normally close to zero — real
+usage means private repo is stressed. SOFR printing above the top of the Fed's
+target range, or a widening `tail_spread_bp`, is the same story in price form.
+Amounts are US dollars (not millions). Rates publish the morning after the
+date they describe; facility results publish the same day.
+
+## FiscalDataProvider
+
+US Treasury cash and auction demand: the Treasury General Account balance from
+the Daily Treasury Statement, and note / bond auction results from
+TreasuryDirect.
+
+```python
+fiscal = FiscalDataProvider()
+
+tga = fiscal.get_tga_balance(days=60)
+# -> TgaBalance
+# tga.balance_usd (US dollars), tga.as_of
+# tga.delta_1d, tga.delta_7d, tga.delta_30d
+# tga.observations -> tuple[Observation, ...] oldest first
+
+demand = fiscal.get_auction_demand("10Y")    # also "2Y", "3Y", "5Y", "7Y", "20Y", "30Y"
+# -> TreasuryAuctionDemand; demand.auctions newest first
+# demand.latest, demand.previous -> TreasuryAuction
+# demand.bid_to_cover_change, demand.high_yield_change, demand.average_bid_to_cover
+# a.auction_date, a.term, a.original_term, a.high_yield (percent), a.bid_to_cover
+# a.offering_amount_usd, a.is_reopening
+# a.indirect_share, a.direct_share, a.dealer_share      fractions (0-1) of the competitive award
+
+auctions = fiscal.list_auctions(term="30Y", limit=5)    # kinds=("Note", "Bond") by default
+```
+
+Cash piling up in the TGA is liquidity drained from the banking system; a
+falling TGA releases it. A sliding bid-to-cover, or a rising dealer share
+(dealers take what nobody else wanted), means weaker demand for US duration.
+The Daily Treasury Statement lags one to two business days. `term` matches the
+*original* term, so a "9-Year 11-Month" reopening counts as a 10-year auction.
+`kinds` also accepts `"TIPS"`, `"FRN"` and `"Bill"`. Auction results come from
+TreasuryDirect rather than FiscalData's own auction dataset, which lags by days.
+
+## HyperliquidProvider
+
+Hyperliquid: next funding rates on Binance, Bybit and Hyperliquid in one call,
+and perpetuals that trade around the clock — crypto, plus US stocks and
+commodities on the `xyz` builder exchange.
+
+```python
+hl = HyperliquidProvider()
+
+fundings = hl.get_predicted_fundings(("BTC", "ETH", "SOL"))
+# -> list[FundingComparison]
+# f.coin, f.venues -> tuple[VenueFunding, ...]      venue: "Binance" | "Bybit" | "Hyperliquid"
+# f.average_annualized_pct, f.max_spread_annualized_pct
+# f.venue("Binance").annualized_pct, .funding_rate, .interval_hours, .next_funding_time
+
+nvda = hl.get_asset("NVDA")                  # a bare stock name resolves to "xyz:NVDA"
+# -> HyperliquidAsset
+# nvda.name, nvda.dex, nvda.mark_price, nvda.oracle_price, nvda.prev_day_price
+# nvda.change_24h_pct, nvda.funding_annualized_pct, nvda.premium
+# nvda.open_interest (units), nvda.open_interest_usd, nvda.day_notional_volume_usd, nvda.max_leverage
+
+several = hl.get_assets(["BTC", "NVDA", "GOLD"])     # unknown names are skipped
+stocks = hl.list_assets("xyz")                       # "" = crypto perps, "xyz" = stocks / commodities
+```
+
+Positive funding means longs pay shorts: leveraged demand to be long. Funding
+intervals differ by venue (hourly on Hyperliquid, usually 8 h on Binance and
+Bybit), so compare `annualized_pct`, never the raw `funding_rate`. Binance and Bybit
+geo-block many networks; this endpoint is how their funding is read from
+anywhere. Stock perps are useful on weekends and overnight, when the cash
+market is shut — but they are small, so check `open_interest_usd` before
+leaning on the price. Everything is a live value; there is no history, so
+there are no 7d / 30d changes.
+
+## DefiLlamaProvider
+
+DefiLlama: stablecoin supply (dollars entering or leaving crypto) and DeFi
+total value locked.
+
+```python
+llama = DefiLlamaProvider()
+
+supply = llama.get_stablecoin_supply()
+# -> StablecoinSupply
+# supply.total_usd, supply.as_of
+# supply.delta_1d, supply.delta_7d, supply.delta_30d      net mint (+) or burn (−), US dollars
+# supply.pct_7d, supply.pct_30d
+# supply.top_assets -> tuple[StablecoinAsset(symbol, name, peg_type, circulating_usd,
+#                                            delta_1d, delta_7d, delta_30d), ...]
+# supply.asset("USDT")
+
+tvl = llama.get_chain_tvl()                  # all chains; or get_chain_tvl("Ethereum")
+# -> ChainTvl: tvl.tvl_usd, tvl.as_of, tvl.delta_7d, tvl.delta_30d, tvl.pct_7d, tvl.pct_30d
+
+chains = llama.list_chains(limit=10)         # -> list[ChainTvlRow(name, tvl_usd, token_symbol)]
+```
+
+A stablecoin is minted when fiat comes in and burned when it leaves, so net
+mint over 7 and 30 days is new buying power arriving and net burn is capital
+going home. TVL moves with token prices as well as with flows — a falling TVL
+in a falling market is mostly price. `get_stablecoin_supply(include_assets=False)`
+skips the per-coin breakdown and its ~600 KB download; if that second request
+fails, `top_assets` is simply empty.
+
+## GpuSpotProvider
+
+Live GPU rental asks on Vast.ai and Akash: the spot price of AI compute.
+
+```python
+gpu = GpuSpotProvider()
+
+snap = gpu.get_spot_prices(("H100", "A100", "RTX 4090"))     # both venues, in parallel
+# -> GpuSpotSnapshot
+# snap.quotes -> tuple[GpuSpotQuote, ...]; snap.errors -> ((label, message), ...); snap.caveat
+h100 = snap.quote("H100", "vast")
+# -> GpuSpotQuote | None
+# h100.median (USD per GPU-hour), h100.p25, h100.p75, h100.low, h100.high
+# h100.n            offers (Vast.ai) or listed GPUs (Akash) behind the quote
+# h100.is_thin      True when n < 10
+# h100.venue ("vast.ai" | "akash"), h100.as_of (fetch time, UTC), h100.note
+
+one = gpu.get_vast_quote("H200")             # a single venue; also get_akash_quote("H200")
+```
+
+Models: `H100`, `H200`, `A100`, `RTX 4090`, `RTX 5090`.
+
+**Read `n` before the price.** This is a thin spot market: a few dozen listed
+machines set each quote, hyperscaler contract pricing is not in it, and one
+host repricing can move the median. Judge the level against `n` and the trend
+over weeks, not hours. Vast.ai quotes use verified hosts only unless you
+construct `GpuSpotProvider(include_unverified=True)`. Akash publishes min /
+median / max, so `p25` and `p75` are `None` there, and `n_available` is the
+number of GPUs currently free. The two venues are different products
+(peer-to-peer hosts vs a decentralised cloud); expect a persistent gap. Quotes
+are live asks with no history, so there is no 7d / 30d change.
+
+## ChinaMacroProvider
+
+What China's own markets price: government bond yields, the yuan, onshore
+commodity futures and equity leverage. Sources are ChinaMoney (CFETS), Sina,
+Eastmoney and, for the offshore yuan, Yahoo's chart endpoint.
+
+```python
+china = ChinaMacroProvider()
+
+bonds = china.get_bond_yields()
+# -> ChinaBondYields
+# bonds.yield_10y, bonds.yield_1y (percent), bonds.as_of
+# bonds.delta_7d, bonds.delta_30d (10Y, percentage points), bonds.slope_10y_1y
+# bonds.ten_year, bonds.one_year -> tuple[Observation, ...] oldest first
+
+fixing = china.get_cny_fixing()              # PBoC daily USD/CNY central parity
+# -> CnyFixing: fixing.usd_cny, fixing.as_of, fixing.delta_7d, fixing.delta_30d
+
+spread = china.get_cnh_spread()              # offshore vs onshore spot
+# -> CnhCnySpread: spread.usd_cnh, spread.usd_cny, spread.spread, spread.spread_pips
+
+futures = china.get_futures(("I0", "RB0"))   # iron ore, rebar (continuous contracts)
+# -> list[ChinaFuturesQuote]
+# q.code, q.name, q.unit ("CNY/t"), q.last, q.prev_settle, q.change_pct
+# q.open_interest, q.volume, q.date, q.time
+
+margin = china.get_margin_balance()          # A-share margin financing
+# -> ChinaMarginBalance: margin.balance_cny, margin.as_of, margin.delta_7d, margin.delta_30d,
+#    margin.share_of_float_pct, margin.net_buy_cny
+
+flows = china.get_stock_connect()
+# -> StockConnectFlow: flows.southbound_net_cny, flows.northbound_net_cny (None — see below)
+
+everything = china.get_snapshot()            # all of the above in parallel
+# -> ChinaMacroSnapshot: .bond_yields, .fixing, .cnh_spread, .futures, .margin,
+#    .stock_connect, .errors (dict of whatever failed), .future("I0")
+```
+
+Futures codes: `I0` iron ore, `RB0` rebar, `HC0` hot-rolled coil, `CU0` copper,
+`AU0` gold, `SC0` crude oil, `JM0` coking coal, `M0` soybean meal.
+
+Reading it: a positive `spread` (USD/CNH above USD/CNY) means the offshore yuan
+is weaker than the onshore one — capital wants out. A falling 10Y yield is the
+bond market pricing weak growth and more easing. Iron ore and rebar are the
+real-time price of Chinese construction demand.
+
+Gotchas:
+
+- **ChinaMoney serves about one month of yield history**, however wide a range
+  is requested. `delta_30d` therefore uses the oldest row available when the
+  window is 25–30 days long, and is `None` when it is shorter.
+- **Northbound Stock Connect net buying is no longer disclosed.**
+  `northbound_net_cny` is `None`; do not read that as zero. Southbound is live.
+- The mainland hosts answer worldwide but are slower and flakier from outside
+  China. Each call is independent, and `get_snapshot()` returns partial results
+  with the failures listed in `.errors` instead of raising.
+- Margin balance publishes after the close for the previous session.
+
+## FinraProvider
+
+FINRA Reg SHO daily short-sale volume: how much of a ticker's off-exchange
+volume was sold short.
+
+```python
+finra = FinraProvider()
+
+sv = finra.get_short_volume("NVDA")          # most recent published session
+# -> FinraShortVolume
+# sv.symbol, sv.date
+# sv.short_volume, sv.short_exempt_volume, sv.total_volume     shares
+# sv.short_ratio (0-1), sv.short_ratio_pct (0-100)
+
+week = finra.get_short_volume_history("NVDA", days=5)    # -> list, newest first
+many = finra.get_many(["NVDA", "AMD", "TSLA"])           # -> dict[str, FinraShortVolume], one file
+```
+
+**This is not short interest.** Short interest is the outstanding short
+position, published twice a month; this is one day's flow. A ratio around
+40–50% is normal, because market makers sell short to fill ordinary buy
+orders. Compare a ticker with its own recent sessions, not with a fixed level.
+The file covers off-exchange (FINRA-reported) volume only, not the whole
+market. It publishes in the evening; before that — and on weekends and
+holidays — the provider walks back to the last published session
+(`lookback_days=7`). Each session is one ~550 KB download (cached for 12
+hours), so keep `days` small.
+
+## FedFundsFuturesProvider
+
+The market-implied Fed path from CBOT 30-day fed funds futures. This is the
+working replacement for `CMEFedWatchProvider`: FedWatch is arithmetic on these
+same public prices.
+
+```python
+ff = FedFundsFuturesProvider()
+
+effr = NyFedProvider().get_reference_rates()["EFFR"].rate
+path = ff.get_fed_rate_path(months=14, current_effr=effr)
+# -> FedRatePath
+# path.anchor_rate, path.anchor_source ("effr" | "front_month"), path.as_of
+# path.points -> tuple[FedRatePathPoint, ...], one per listed contract month
+# p.month ("2027-03"), p.symbol ("ZQH27.CBT"), p.price, p.implied_rate (100 − price)
+# p.delta_7d_bp, p.delta_30d_bp                 how that month repriced
+# path.change_bp(p)                             implied rate minus the anchor, in bp
+# path.moves_priced(p)                          the same in 25 bp steps (negative = cuts)
+# path.point_for("2027-06"), path.point_at(6)   by month, or N months ahead
+# path.terminal, path.trough, path.peak, path.total_change_bp
+```
+
+`from digital_oracle import get_fed_rate_path` is the same call without
+constructing the provider.
+
+**The implied rate is a monthly average, not a meeting outcome.** Each contract
+settles at 100 minus the *average* effective fed funds rate for its month, so a
+month containing a meeting blends the rate before and after it. The provider
+reports that raw number and does **not** split it into per-meeting
+probabilities — that needs the FOMC calendar and an assumption about the
+intra-month step. For a per-meeting distribution use Kalshi `KXFED`; use this
+for the level and the total easing or tightening priced. Pass `current_effr`
+(the NY Fed EFFR print) so "cuts priced" is measured from today's rate;
+without it the anchor is the front-month contract, which already blends the
+days of the month that have happened. Contracts that are not listed yet are
+skipped and named in `path.skipped_symbols`. Prices come from Yahoo's chart
+endpoint over plain HTTP — no `yfinance` needed.
+
+## Signal cards and topic snapshots
+
+Numbers reach the model already computed. A `SignalCard` is one signal with
+its value, data date, staleness, 7d / 30d change and direction; `snapshot()`
+returns a list of them for a preset question.
+
+```python
+result = snapshot("fed_rates")               # also: recession, gold, btc_crypto, ai_bubble,
+                                             #       china_macro, us_equities, geopolitics
+# -> SnapshotResult
+# result.cards, result.derived_cards -> list[SignalCard]
+# result.errors -> {signal label: message}     report these; never fill them in
+# result.stale_cards, result.card("card_id"), result.notes, result.elapsed_seconds
+print(result.to_prompt())                    # card lines only; to_markdown() / to_dict() also exist
+
+topics = list_topics()                       # -> list[Topic]: t.id, t.title, t.question, t.description
+
+# Building cards yourself
+card = make_card("us10y", "US Treasury", "US 10Y yield", 4.997, "%", "2026-12-08",
+                 delta_7d=-0.001, delta_30d=0.21)
+# card.direction == "flat"       a 0.001-point move is inside the deadband, never "falling"
+# card.stale, card.as_of, card.summary_line, card.to_dict()
+
+hy = FredProvider().get_series("BAMLH0A0HYM2")
+card = series_card("hy_oas", "FRED BAMLH0A0HYM2", hy.title, hy.observations, hy.unit)
+print(format_cards_for_prompt([card]))
+```
+
+`SignalCard` fields: `id`, `source`, `title`, `latest`, `unit`, `as_of`,
+`stale`, `delta_7d`, `delta_30d`, `direction`, `context`, `summary_line`.
+
+- `direction` is `rising`, `falling`, `flat` or `unknown` (no change available).
+  The deadband is 0.02 for units in percent or percentage points, 2 for `bp`,
+  and 0.5% of the level otherwise; override it with `deadband=`.
+- `stale` is `True` when `as_of` is missing or older than `max_age_days`
+  (default 5; the preset signals set it per source cadence). The summary line
+  then starts with `[STALE]`.
+- `as_of` is the data date from the source, not the fetch time.
+- A card with no history prints `trend n/a`. That is a statement about the
+  source, not a flat reading.
+- `snapshot()` is standard library only (prices come from Yahoo's chart
+  endpoint, not `yfinance`), takes a `timeout_seconds` (default 75) and accepts
+  aliases such as `"btc"`, `"ai"`, `"china"`, `"fed"`. An unknown topic raises
+  `ValueError`.
+
 ## gather
 
 Run independent calls concurrently and keep partial results.
@@ -535,8 +1024,8 @@ HTTP 429 / 502 / 503 / 504 up to three times with backoff.
 ## Unavailable and legacy
 
 - **`CMEFedWatchProvider`** — CME's bot protection rejects automated clients, so
-  `get_probabilities()` raises `ProviderError`. Use Kalshi `KXFED` for the
-  market-implied rate path.
+  `get_probabilities()` raises `ProviderError`. Use `FedFundsFuturesProvider`
+  for the market-implied rate path, or Kalshi `KXFED` for per-meeting contracts.
 - **`StooqProvider`** — kept for backward compatibility. It maps old Stooq-style
   symbols (`spy.us`, `xauusd`, `cl.c`) onto `YahooPriceProvider`; new code should
   call `YahooPriceProvider` directly.

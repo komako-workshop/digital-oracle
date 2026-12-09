@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol
 
@@ -7,6 +8,7 @@ from digital_oracle.cache import TTLCache
 from digital_oracle.http import JsonHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float
+from ._series import Observation, delta_over_days, sorted_observations, utc_date_from_epoch
 from .base import ProviderParseError, SignalProvider
 
 KALSHI_API_URL = "https://api.elections.kalshi.com/trade-api/v2"
@@ -250,10 +252,99 @@ class KalshiOrderBook:
         return (self.best_yes_bid + self.best_yes_ask) / 2.0
 
 
+@dataclass(frozen=True)
+class KalshiCandle:
+    end_ts: int
+    date: str  # UTC date the candle closed on
+    #: Yes probability at the close, 0-1: last trade, else the quote midpoint.
+    probability: float | None
+    close: float | None  # last traded price in the period (None = no trade)
+    yes_bid: float | None
+    yes_ask: float | None
+    volume: float | None
+    open_interest: float | None
+
+
+@dataclass(frozen=True)
+class KalshiPriceHistory:
+    """Candlesticks for one market, oldest first."""
+
+    ticker: str
+    series_ticker: str
+    period_minutes: int
+    candles: tuple[KalshiCandle, ...]
+
+    @property
+    def observations(self) -> tuple[Observation, ...]:
+        """One probability per day (the last candle of each day wins)."""
+        return sorted_observations(
+            Observation(candle.date, candle.probability)
+            for candle in self.candles
+            if candle.probability is not None
+        )
+
+    @property
+    def latest_probability(self) -> float | None:
+        rows = self.observations
+        return rows[-1].value if rows else None
+
+    @property
+    def latest_date(self) -> str | None:
+        rows = self.observations
+        return rows[-1].date if rows else None
+
+    @property
+    def delta_7d(self) -> float | None:
+        """Change in the yes probability over 7 days, in probability points (0-1)."""
+        return delta_over_days(self.observations, 7)
+
+    @property
+    def delta_30d(self) -> float | None:
+        return delta_over_days(self.observations, 30)
+
+    @property
+    def total_volume(self) -> float:
+        return sum(candle.volume or 0.0 for candle in self.candles)
+
+
+def _candle_side(raw: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    side = raw.get(name)
+    return side if isinstance(side, Mapping) else {}
+
+
+def _parse_candle(raw: Mapping[str, Any]) -> KalshiCandle | None:
+    end_ts = _coerce_float(raw.get("end_period_ts"))
+    if end_ts is None:
+        return None
+    price, bid, ask = (_candle_side(raw, name) for name in ("price", "yes_bid", "yes_ask"))
+    close = _price(price, "close")
+    yes_bid = _price(bid, "close")
+    yes_ask = _price(ask, "close")
+    probability = close
+    if probability is None:
+        # No trade in the period. A two-sided quote gives a midpoint; a
+        # one-sided book (bid 0) only bounds the price, so fall back to the
+        # last price that actually traded.
+        if yes_bid is not None and yes_ask is not None and yes_bid > 0 and yes_ask > 0:
+            probability = (yes_bid + yes_ask) / 2.0
+        else:
+            probability = _price(price, "previous")
+    return KalshiCandle(
+        end_ts=int(end_ts),
+        date=utc_date_from_epoch(end_ts),
+        probability=probability,
+        close=close,
+        yes_bid=yes_bid,
+        yes_ask=yes_ask,
+        volume=_quantity(raw, "volume"),
+        open_interest=_quantity(raw, "open_interest"),
+    )
+
+
 class KalshiProvider(SignalProvider):
     provider_id = "kalshi"
     display_name = "Kalshi"
-    capabilities = ("event_markets", "order_book")
+    capabilities = ("event_markets", "order_book", "price_history")
 
     def __init__(self, http_client: KalshiHttpClient | None = None):
         self.http_client = http_client or UrllibJsonClient()
@@ -344,6 +435,51 @@ class KalshiProvider(SignalProvider):
             else None,
             markets=tuple(markets),
             raw=raw_event,
+        )
+
+    def get_candlesticks(
+        self,
+        ticker: str,
+        *,
+        series_ticker: str | None = None,
+        days: int = 35,
+        period_interval: int = 1440,
+        end_ts: int | None = None,
+    ) -> KalshiPriceHistory:
+        """Price history for one market, for 7d / 30d probability trends.
+
+        ``period_interval`` is the candle length in minutes and must be 1, 60 or
+        1440 (Kalshi accepts nothing else). ``series_ticker`` defaults to the
+        part of the market ticker before the first dash (``KXFED-27DEC-T4.25``
+        → ``KXFED``), which holds for every series Kalshi lists today.
+        """
+        cleaned = ticker.strip()
+        if not cleaned:
+            raise ValueError("ticker is required")
+        if period_interval not in (1, 60, 1440):
+            raise ValueError("period_interval must be 1, 60 or 1440 minutes")
+        series = (series_ticker or cleaned.split("-", 1)[0]).strip()
+        end = int(end_ts if end_ts is not None else time.time())
+        start = end - max(1, days) * 86400
+        payload = self.http_client.get_json(
+            f"{KALSHI_API_URL}/series/{series}/markets/{cleaned}/candlesticks",
+            params={"start_ts": start, "end_ts": end, "period_interval": period_interval},
+        )
+        candles = [
+            candle
+            for candle in (
+                _parse_candle(raw)
+                for raw in _unwrap_list(payload, key="candlesticks")
+                if isinstance(raw, Mapping)
+            )
+            if candle is not None
+        ]
+        candles.sort(key=lambda candle: candle.end_ts)
+        return KalshiPriceHistory(
+            ticker=cleaned,
+            series_ticker=series,
+            period_minutes=period_interval,
+            candles=tuple(candles),
         )
 
     def get_order_book(self, ticker: str, *, depth: int = 10) -> KalshiOrderBook:

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "digital-oracle"
+version = "1.2.0"
+description = "Market-implied signals from zero-API-key sources: prediction markets, rates, credit, volatility, positioning, liquidity, crypto flows and GPU spot prices, as deterministic signal cards."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "komako-workshop" }]
+keywords = ["finance", "prediction-markets", "macro", "market-data", "agent-skill"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+# The core is standard library only: every keyless provider, the signal cards,
+# the topic snapshots and the CLI run with no third-party package installed.
+dependencies = []
+
+[project.optional-dependencies]
+# Price history via yfinance (YahooPriceProvider) and US options chains
+# (YFinanceProvider). Nothing else needs it.
+yfinance = ["yfinance>=0.2.40"]
+
+[project.scripts]
+digital-oracle = "digital_oracle.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/komako-workshop/digital-oracle"
+Repository = "https://github.com/komako-workshop/digital-oracle"
+Issues = "https://github.com/komako-workshop/digital-oracle/issues"
+
+[tool.setuptools.packages.find]
+include = ["digital_oracle*"]

@@ -1,0 +1,82 @@
+name: Live smoke
+
+# Nightly health check of every data source against the real upstreams.
+#
+# Read the result with the runner's network in mind. GitHub-hosted runners sit
+# on datacenter IP ranges, and several sources treat those differently from a
+# home connection: Polymarket, Kalshi, ChinaMoney and Yahoo may report
+# GEO-BLOCKED or RATE-LIMITED here while working from a residential network.
+# A red run therefore means "open the report", not "the provider is broken".
+#
+# cme_fedwatch is expected to be GEO-BLOCKED everywhere (CME rejects automated
+# clients). The strict mode already excludes it, so it never fails this job.
+#
+# The smoke runs exactly once. Its report is uploaded whether or not it
+# passed, and the last step replays the captured exit code.
+
+on:
+  schedule:
+    # 07:17 UTC, every day: the middle of the US night, after the evening
+    # publications (FINRA, Cboe, Treasury), and off the top of the hour, when
+    # scheduled workflows queue up.
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    name: Live smoke (strict)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # The extra pulls in yfinance, so the two Yahoo providers are checked
+      # instead of being reported as SKIPPED.
+      - name: Install with the yfinance extra
+        run: python -m pip install ".[yfinance]"
+
+      - name: Run the live smoke and capture its exit code
+        id: smoke
+        shell: bash
+        run: |
+          set +e
+          # --json puts the JSON document alone on stdout; the status table
+          # goes to stderr.
+          digital-oracle smoke --strict --json > smoke-report.json 2> smoke-table.txt
+          code=$?
+          set -e
+          echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
+          cat smoke-table.txt
+          {
+            echo '```text'
+            cat smoke-table.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: live-smoke-report-${{ github.run_id }}
+          path: |
+            smoke-report.json
+            smoke-table.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Fail when a source is unexpectedly unhealthy
+        if: steps.smoke.outputs.exit_code != '0'
+        run: |
+          echo "::error::The strict live smoke exited with code ${{ steps.smoke.outputs.exit_code }}. See the live-smoke-report artifact."
+          exit 1

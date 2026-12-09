@@ -8,6 +8,7 @@ from typing import Any, Mapping
 from digital_oracle.http import HttpClientError, JsonHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float, _coerce_int
+from ._series import Observation, delta_over_days, sorted_observations, utc_date_from_epoch
 from .base import ProviderParseError, SignalProvider
 
 GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
@@ -196,10 +197,52 @@ class PolymarketEventQuery:
     title_contains: str | None = None  # client-side filter on event title
 
 
+#: Lookback windows the CLOB ``prices-history`` endpoint accepts.
+PRICE_HISTORY_INTERVALS = ("1h", "6h", "1d", "1w", "1m", "max")
+
+
+@dataclass(frozen=True)
+class PolymarketPricePoint:
+    timestamp: int
+    date: str
+    price: float  # probability of the outcome, 0-1
+
+
+@dataclass(frozen=True)
+class PolymarketPriceHistory:
+    """Price history of one outcome token, oldest first."""
+
+    token_id: str
+    interval: str
+    points: tuple[PolymarketPricePoint, ...]
+
+    @property
+    def observations(self) -> tuple[Observation, ...]:
+        """One probability per day (the last point of each day wins)."""
+        return sorted_observations(Observation(point.date, point.price) for point in self.points)
+
+    @property
+    def latest_probability(self) -> float | None:
+        return self.points[-1].price if self.points else None
+
+    @property
+    def latest_date(self) -> str | None:
+        return self.points[-1].date if self.points else None
+
+    @property
+    def delta_7d(self) -> float | None:
+        """Change in probability over 7 days, in probability points (0-1)."""
+        return delta_over_days(self.observations, 7)
+
+    @property
+    def delta_30d(self) -> float | None:
+        return delta_over_days(self.observations, 30)
+
+
 class PolymarketProvider(SignalProvider):
     provider_id = "polymarket"
     display_name = "Polymarket"
-    capabilities = ("event_markets", "order_book")
+    capabilities = ("event_markets", "order_book", "price_history")
 
     def __init__(self, http_client: JsonHttpClient | None = None):
         self.http_client = http_client or UrllibJsonClient()
@@ -329,6 +372,45 @@ class PolymarketProvider(SignalProvider):
         if not payload:
             return None
         return self._parse_event(payload[0])
+
+    def get_price_history(
+        self,
+        token_id: str,
+        *,
+        interval: str = "max",
+        fidelity: int = 1440,
+    ) -> PolymarketPriceHistory:
+        """Probability history of one outcome token, for 7d / 30d trends.
+
+        ``token_id`` comes from ``market.token_id_for("Yes")``. ``interval`` is
+        the lookback window (``1w``, ``1m``, ``max`` …) and ``fidelity`` the
+        spacing of points in minutes; the default is one point per day over the
+        market's whole life. Use ``max`` (not ``1m``) when the 30-day change
+        matters: ``1m`` starts exactly a month back and leaves no earlier point
+        to compare against.
+        """
+        cleaned = str(token_id).strip()
+        if not cleaned:
+            raise ValueError("token_id is required")
+        if interval not in PRICE_HISTORY_INTERVALS:
+            raise ValueError(f"interval must be one of {', '.join(PRICE_HISTORY_INTERVALS)}")
+        payload = self.http_client.get_json(
+            f"{CLOB_BASE_URL}/prices-history",
+            params={"market": cleaned, "interval": interval, "fidelity": max(1, int(fidelity))},
+        )
+        if not isinstance(payload, Mapping) or not isinstance(payload.get("history"), list):
+            raise ProviderParseError("expected prices-history payload.history to be a list")
+        points: list[PolymarketPricePoint] = []
+        for raw in payload["history"]:
+            if not isinstance(raw, Mapping):
+                continue
+            stamp = _coerce_float(raw.get("t"))
+            price = _coerce_float(raw.get("p"))
+            if stamp is None or price is None:
+                continue
+            points.append(PolymarketPricePoint(int(stamp), utc_date_from_epoch(stamp), price))
+        points.sort(key=lambda point: point.timestamp)
+        return PolymarketPriceHistory(token_id=cleaned, interval=interval, points=tuple(points))
 
     def get_order_book(self, token_id: str) -> OrderBook:
         payload = self.http_client.get_json(

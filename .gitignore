@@ -4,3 +4,6 @@ tmp_*.py
 .claude/
 .deps/
 .venv/
+*.egg-info/
+build/
+dist/

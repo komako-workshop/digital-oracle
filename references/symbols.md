@@ -155,7 +155,13 @@ Trading data with no structured source here. Fetch with `WebSearchProvider`.
 | Data | Search phrase | What it signals |
 |------|---------------|-----------------|
 | Sovereign CDS | "[country] sovereign CDS 5 year spread" | Direct pricing of default / war risk |
-| High-yield spread | "US high yield OAS spread" | Credit risk premium (`HYG` is the structured proxy) |
 | Baltic Dry Index | "Baltic Dry Index current" | Global shipping activity |
 | War risk premium | "war risk insurance premium shipping [region]" | Insurers' price for a conflict zone |
 | Uranium spot | "uranium spot price" | Nuclear fuel cycle |
+
+Since v1.2 several series that used to need a search have a structured source —
+see [providers.md](providers.md): high-yield and investment-grade OAS, breakeven
+inflation and real yields (`FredProvider`, e.g. `BAMLH0A0HYM2`), VIX3M / SKEW /
+put-call ratios (`CboeProvider`), SOFR and reverse-repo usage (`NyFedProvider`),
+the Fed funds implied path (`FedFundsFuturesProvider`), China government bond
+yields and onshore iron ore / rebar (`ChinaMacroProvider`).

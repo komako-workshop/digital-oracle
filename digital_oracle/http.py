@@ -50,6 +50,14 @@ class TextHttpClient(Protocol):
     def get_text(self, url: str, *, params: Mapping[str, object] | None = None) -> str: ...
 
 
+class JsonPostHttpClient(Protocol):
+    """Clients that can POST a JSON body (Hyperliquid's ``/info`` endpoint)."""
+
+    def post_json(
+        self, url: str, payload: object, *, params: Mapping[str, object] | None = None
+    ) -> Any: ...
+
+
 def _serialize_query_value(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -115,6 +123,25 @@ class UrllibJsonClient:
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise HttpClientError(f"invalid json payload: {request_url}", url=request_url) from exc
 
+    def post_json(
+        self, url: str, payload: object, *, params: Mapping[str, object] | None = None
+    ) -> Any:
+        """POST ``payload`` as a JSON body and parse the JSON answer.
+
+        Same timeout, retry and error translation as :meth:`get_json`. Only use
+        it for read-only "query by POST" endpoints: a retried POST is sent again.
+        """
+        request_url = _build_url(url, params)
+        try:
+            data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise HttpClientError(f"payload is not JSON-serializable: {request_url}", url=request_url) from exc
+        body, _charset = self._fetch(request_url, data=data)
+        try:
+            return json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise HttpClientError(f"invalid json payload: {request_url}", url=request_url) from exc
+
     def get_text(self, url: str, *, params: Mapping[str, object] | None = None) -> str:
         request_url = _build_url(url, params)
         body, charset = self._fetch(request_url)
@@ -125,15 +152,18 @@ class UrllibJsonClient:
         except LookupError:
             return body.decode("utf-8", errors="replace")
 
-    def _fetch(self, url: str) -> tuple[bytes, str | None]:
-        """Return ``(body, charset)``, rotating through the proxy pool if one is set."""
+    def _fetch(self, url: str, *, data: bytes | None = None) -> tuple[bytes, str | None]:
+        """Return ``(body, charset)``, rotating through the proxy pool if one is set.
+
+        ``data`` turns the request into a JSON POST.
+        """
         if self.proxy_pool is None or not self.proxy_pool.configured:
-            return self._fetch_via(url, DIRECT)
+            return self._fetch_via(url, DIRECT, data=data)
 
         last_error: HttpClientError | None = None
         for endpoint in self.proxy_pool.candidates():
             try:
-                result = self._fetch_via(url, endpoint)
+                result = self._fetch_via(url, endpoint, data=data)
             except HttpClientError as exc:
                 # A throttle answers with a status code, so it has to burn the
                 # proxy too — otherwise rotation never kicks in for the exact
@@ -147,14 +177,21 @@ class UrllibJsonClient:
             raise last_error
         raise HttpClientError(f"request failed (no endpoint available): {url}", url=url)
 
-    def _fetch_via(self, url: str, proxy: str) -> tuple[bytes, str | None]:
+    def _fetch_via(
+        self, url: str, proxy: str, *, data: bytes | None = None
+    ) -> tuple[bytes, str | None]:
         opener = build_opener(ProxyHandler({"http": proxy, "https": proxy})) if proxy else None
         attempts = max(1, self.retry_attempts)
         last_error: BaseException | None = None
         for attempt in range(1, attempts + 1):
             # urllib mutates a Request while opening it (ProxyHandler rewrites
             # .host and sets tunnel state), so every attempt gets a fresh one.
-            request = Request(url, headers=dict(self.headers))
+            headers = dict(self.headers)
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+                request = Request(url, data=data, headers=headers, method="POST")
+            else:
+                request = Request(url, headers=headers)
             try:
                 response = (
                     opener.open(request, timeout=self.timeout_seconds)

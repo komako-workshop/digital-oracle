@@ -1,6 +1,6 @@
 ---
 name: digital-oracle
-version: 1.1.0
+version: 1.2.0
 description: "Answer prediction questions using market trading data, not opinions. Use when the user asks probability questions about geopolitics, economics, markets, industries, or any topic where real money is being traded on the outcome. Examples: 'What's the probability of WW3?', 'Will there be a recession?', 'Is AI in a bubble?', 'When will the Russia-Ukraine war end?', 'Is it a good time to buy gold?', 'Will SPY drop 5% this month?', 'Is NVDA options premium overpriced?'. The skill reads prices from prediction markets, commodities, equities, options chains, derivatives, yield curves, and currencies, then cross-validates multiple signals to produce a structured probability report."
 metadata: { "openclaw": { "emoji": "📈", "requires": { "bins": ["uv"] } } }
 ---
@@ -44,7 +44,8 @@ Based on question type, select from the signal menu below. **Don't use just one 
 - BIS: Central bank policy rate trends in relevant countries
 - FearGreedProvider: CNN Fear & Greed Index (composite of 7 price signals)
 - Volatility: VIX (`^VIX`) and MOVE (`^MOVE`) through YahooPriceProvider
-- Web search: sovereign CDS, war risk premiums, BDI freight rates, high-yield OAS
+- FredProvider: high-yield OAS (`BAMLH0A0HYM2`) — structured, no web search needed
+- Web search: sovereign CDS, war risk premiums, BDI freight rates
 - Currencies: Currency pairs of relevant countries (e.g. USDRUB=X, USDCNY=X)
 - Country ETFs: Asset flows in relevant countries (e.g. FXI, EWY)
 
@@ -58,11 +59,12 @@ Based on question type, select from the signal menu below. **Don't use just one 
 - Deribit: BTC futures basis (risk appetite proxy)
 - CoinGecko: Crypto total market cap + BTC dominance (risk appetite proxy)
 - FearGreedProvider: CNN Fear & Greed Index (7 price signals composite → 0-100)
-- Kalshi `KXFED` series: FOMC rate-decision contracts — the rate path. `KXRECSSNBER`: NBER recession contracts. (CMEFedWatchProvider is blocked by CME's bot protection; do not use it.)
+- Kalshi `KXFED` series: FOMC rate-decision contracts — the rate path. `KXRECSSNBER`: NBER recession contracts. FedFundsFuturesProvider: the implied rate path from fed funds futures. (CMEFedWatchProvider is blocked by CME's bot protection; do not use it.)
 - Polymarket: Recession-related contracts, central bank rate path
 - Currencies: Dollar index (`DX-Y.NYB`), emerging market currencies
 - Volatility and credit: VIX (`^VIX`), MOVE (`^MOVE`), high-yield bond ETF (`HYG`) through YahooPriceProvider
-- Web search: High-yield bond spread (HY OAS), TED spread, BDI freight rates
+- FredProvider: high-yield OAS (`BAMLH0A0HYM2`), Sahm rule (`SAHMREALTIME`), GDPNow, financial conditions (`NFCI`)
+- Web search: TED spread, BDI freight rates
 
 #### Industry cycle / Bubble assessment
 - YahooPriceProvider: Industry leader stock trends, sector ETFs
@@ -133,10 +135,59 @@ Only keep signals that pass all three checks. This reduces noise, saves fetch ti
 ```bash
 export PYTHONPATH=<skill-directory>
 uv run --with yfinance python my_fetch.py   # everything, including Yahoo prices and options
-python3 my_fetch.py                         # also fine: 12 of 14 providers are pure stdlib
+python3 my_fetch.py                         # also fine: 22 of 24 providers are pure stdlib
 ```
 
 (A script saved *inside* the skill directory, or code piped to `python3 -` from that directory, imports without `PYTHONPATH`.) Without `uv`, install the one optional dependency with `pip install yfinance`, or `uv pip install --target <skill-directory>/.deps yfinance`, which the package picks up automatically.
+
+#### v1.2 fast path: `snapshot(topic)` first, `gather()` for the rest
+
+If the question matches one of eight preset topics, start with one call. It fetches that topic's signals in parallel (standard library only, no `yfinance`; capped at 75 s by default) and returns them as **signal cards**.
+
+| Topic id | Use it when the question is about |
+|----------|-----------------------------------|
+| `recession` | US recession odds, the macro cycle |
+| `fed_rates` | The Fed path, cuts or hikes priced, front-end rates |
+| `gold` | Gold: what is driving it, whether the trade is crowded |
+| `btc_crypto` | Bitcoin / crypto: leverage vs real inflows |
+| `ai_bubble` | AI bubble, GPU / compute pricing, NVDA positioning |
+| `china_macro` | China growth, the yuan, onshore commodities and leverage |
+| `us_equities` | US equity risk, volatility, crash hedging, positioning |
+| `geopolitics` | War and geopolitical risk premia |
+
+```python
+from digital_oracle import snapshot
+
+result = snapshot("recession")
+print(result.to_prompt())      # card lines, derived cross-market cards, and what was UNAVAILABLE
+for label, error in result.errors.items():
+    print(f"MISSING {label}: {error}")
+```
+
+Then use `gather()` (below) for whatever the preset does not cover — the specific Polymarket / Kalshi contracts for this question, a single stock's options chain, A-share fund flow — and analyse both together. The preset is a floor, not the report: the iron rules, Step 5 and the Step 6 structure still apply. Skip it when no topic fits.
+
+**How to use the cards:**
+
+- Every number on a card — value, 7d / 30d change, direction — was computed in code. Quote it as printed. Do not recompute a change, re-derive a ratio from two cards, or turn `flat` into "rising" / "falling": `flat` means the move is inside the noise band.
+- Always carry the card's `as of` date into the report. It is the data date, not today.
+- A `[STALE]` card is older than its source normally publishes. Say so and down-weight it.
+- `trend n/a` means the source has no history (GPU asks, perpetual marks). Do not infer a trend.
+- Anything under `UNAVAILABLE` / `result.errors` is reported as missing. Never fill it in.
+
+**Ten providers added in v1.2** (plain arguments, no query objects — signatures and gotchas in [references/providers.md](references/providers.md)):
+
+- `FredProvider().get_series("BAMLH0A0HYM2")` — high-yield / investment-grade OAS, breakevens, real yield, 2s10s, SOFR, NFCI, GDPNow, Sahm rule
+- `CboeProvider()` — `get_vix_term_structure()`, `get_put_call_ratios()`, `get_vx_futures()`, `get_index_history("SKEW")`
+- `NyFedProvider()` — `get_reference_rates()` (SOFR, EFFR), `get_reverse_repo()`, `get_standing_repo()`
+- `FiscalDataProvider()` — `get_tga_balance()`, `get_auction_demand("10Y")`
+- `HyperliquidProvider()` — `get_predicted_fundings()` (Binance / Bybit / Hyperliquid), `get_asset("NVDA")` (24x7 stock perp)
+- `DefiLlamaProvider()` — `get_stablecoin_supply()` (mint / burn), `get_chain_tvl()`
+- `GpuSpotProvider().get_spot_prices()` — H100 / A100 / RTX 4090 rental asks; a thin market, always report `n`
+- `ChinaMacroProvider().get_snapshot()` — CGB yields, yuan fixing, CNH−CNY spread, iron ore / rebar, margin balance
+- `FinraProvider().get_short_volume("NVDA")` — daily short-sale volume; this is not short interest
+- `FedFundsFuturesProvider().get_fed_rate_path()` — implied policy rate per month (a monthly average, not per-meeting odds); the working replacement for CME FedWatch
+
+Also new on existing providers: `cftc.get_financial_positioning("ES")` (asset managers vs leveraged funds in index, rate, FX, VIX and bitcoin futures), `edgar.get_form4_trades("NVDA")` (insider buys and sales in dollars), `kalshi.get_candlesticks(ticker)` and `pm.get_price_history(token_id)` (7d / 30d probability trend).
 
 Use digital-oracle's Python providers to fetch structured data, calling all sources in parallel with `gather()` (including web search):
 
@@ -207,13 +258,13 @@ result = gather({
     "cn_flow": lambda: eastmoney.get_fund_flow(EastmoneyFundFlowQuery(symbol="002156", limit=10)),
     "cn_sectors": lambda: eastmoney.list_sector_fund_flow(EastmoneySectorFlowQuery(limit=15)),
     # Web search runs in parallel with structured providers
-    "hy_spread": lambda: web.search("US high yield bond spread OAS"),
+    "bdi": lambda: web.search("Baltic Dry Index current"),
     "cds": lambda: web.search("Israel sovereign CDS 5 year spread"),
 }, timeout_seconds=60)
 
 # Partial failures don't affect other results
 curve = result.get("yield_curve")           # re-raises if this task failed
-hy_info = result.get_or("hy_spread", None)  # WebSearchResult — use .text() to render
+bdi_info = result.get_or("bdi", None)       # WebSearchResult — use .text() to render
 for label, error in result.errors.items():  # always check what did not come back
     print(f"MISSING {label}: {error}")
 
@@ -225,7 +276,7 @@ if chain:
     print(f"Max pain: {chain.max_pain()}")
 ```
 
-**All 14 providers:**
+**All 24 providers:**
 
 | Provider | Data Type | Purpose | Dependency |
 |----------|-----------|---------|------------|
@@ -242,18 +293,28 @@ if chain:
 | WorldBankProvider | Development indicators | GDP, population, trade, macro data | stdlib |
 | FearGreedProvider | Market sentiment | CNN 7-signal composite → 0-100 score | stdlib |
 | EastmoneyProvider | China A-share | Quotes, OHLCV, order-size fund flow, sector rotation | stdlib |
-| WebSearchProvider | Web search | CDS, BDI, HY OAS and other unstructured data | stdlib |
+| WebSearchProvider | Web search | CDS, BDI and other unstructured data | stdlib |
+| FredProvider | FRED market series | HY / IG OAS, breakevens, real yield, 2s10s, SOFR, NFCI, GDPNow, Sahm rule | stdlib |
+| CboeProvider | Volatility and options sentiment | VIX family, VIX/VIX3M term structure, put/call ratios, VX futures | stdlib |
+| NyFedProvider | Money-market plumbing | SOFR / EFFR with percentiles, ON RRP and SRF usage | stdlib |
+| FiscalDataProvider | Treasury cash and auctions | TGA balance, bid-to-cover, indirect / dealer share | stdlib |
+| HyperliquidProvider | Perpetuals | Cross-exchange funding, open interest, 24x7 stock / commodity perps | stdlib |
+| DefiLlamaProvider | On-chain dollars | Stablecoin mint / burn, DeFi TVL | stdlib |
+| GpuSpotProvider | GPU rental prices | H100 / A100 / RTX 4090 spot asks on Vast.ai and Akash (thin market) | stdlib |
+| ChinaMacroProvider | China macro pricing | CGB yields, yuan fixing, CNH−CNY spread, iron ore / rebar, margin balance | stdlib |
+| FinraProvider | Short-sale volume | Daily short volume ratio per US ticker (not short interest) | stdlib |
+| FedFundsFuturesProvider | Fed funds futures | Market-implied policy rate path, cuts / hikes priced | stdlib |
 
-> 12 of the 14 providers have zero external dependencies; none needs an API key. YahooPriceProvider and YFinanceProvider require `yfinance`.
+> 22 of the 24 providers have zero external dependencies; none needs an API key. YahooPriceProvider and YFinanceProvider require `yfinance`.
 >
-> Two more classes exist but are not counted: `CMEFedWatchProvider` (blocked by CME's bot protection — use Kalshi `KXFED`) and `StooqProvider` (a legacy shim that forwards to YahooPriceProvider).
+> Two more classes exist but are not counted: `CMEFedWatchProvider` (blocked by CME's bot protection — use `FedFundsFuturesProvider` or Kalshi `KXFED`) and `StooqProvider` (a legacy shim that forwards to YahooPriceProvider).
 
 **WebSearchProvider usage:**
 - `web.search("query")` → returns `WebSearchResult` (search summary) — render with `.text()`
 - `web.fetch_page("url")` → returns `WebPageContent` (page body extraction)
 - Search engine is DuckDuckGo, zero API keys needed
 
-**Data not available via structured providers — use web search instead:** sovereign CDS spreads, BDI freight rates, war risk premiums, high-yield OAS — these need to be fetched from financial web pages. They are still trading data and comply with the methodology. (VIX, MOVE, the dollar index and TTF gas *are* structured: `^VIX`, `^MOVE`, `DX-Y.NYB`, `TTF=F` on YahooPriceProvider.)
+**Data not available via structured providers — use web search instead:** sovereign CDS spreads, BDI freight rates, war risk premiums — these need to be fetched from financial web pages. They are still trading data and comply with the methodology. (VIX, MOVE, the dollar index and TTF gas *are* structured: `^VIX`, `^MOVE`, `DX-Y.NYB`, `TTF=F` on YahooPriceProvider. So is high-yield OAS: `FredProvider().get_series("BAMLH0A0HYM2")`.)
 
 **When a call fails or returns nothing:** say so in the report rather than silently dropping the signal. An empty list from a prediction market means no contract matched — try `search_events()` with different wording, or `list_series()` for Kalshi — not that the probability is zero.
 
@@ -355,10 +416,10 @@ Four analysis dimensions:
 - European stocks available on Yahoo Finance with exchange suffix (e.g. `RHM.DE` for Rheinmetall, `BA.L` for BAE Systems)
 - Prediction market contracts vary in liquidity — contracts with volume < $100K should be discounted
 - Different signals update at different frequencies: prediction markets real-time, Yahoo Finance daily bars (the latest bar is intraday during market hours), Treasury curve daily after the close, CFTC weekly
-- CFTC COT is as of Tuesday, published Friday. `commodity_name` is an uppercase substring ("GOLD", "CRUDE OIL", "COPPER", "NATURAL GAS", "WHEAT"). It covers **physical commodities only** — equity-index, VIX, rates and currency futures are in a different CFTC report and return an empty list. One report per date is returned: the contract with the highest open interest
+- CFTC COT is as of Tuesday, published Friday. `commodity_name` is an uppercase substring ("GOLD", "CRUDE OIL", "COPPER", "NATURAL GAS", "WHEAT"). `list_reports` covers **physical commodities only** and returns an empty list for equity-index, VIX, rates and currency futures — read those with `cftc.get_financial_positioning("ES")` (also NQ, ZN, ZT, DX, 6J, 6E, VX, BTC). One report per date is returned: the contract with the highest open interest
 - CoinGecko free API has rate limits (~10-30 req/min) — don't pack too many CoinGecko calls in gather
 - EDGAR: SEC requires a contact email in the User-Agent. `EdgarProvider()` works out of the box with a project default; set `EDGAR_USER_EMAIL` (or pass `user_email=`) to identify yourself properly under SEC's fair-access policy. First call downloads the ticker→CIK map, slightly slow
-- EDGAR `get_insider_transactions` returns Form 4 *filings* (dates and accession numbers), not parsed buy/sell amounts — read it as filing cadence. A burst of Form 4s is a prompt to look closer, not proof of selling
+- EDGAR `get_insider_transactions` returns Form 4 *filings* (dates and accession numbers), not parsed buy/sell amounts — read it as filing cadence. A burst of Form 4s is a prompt to look closer, not proof of selling. To see direction and dollars, call `edgar.get_form4_trades(ticker)`: open-market buys vs sales, and the share sold under 10b5-1 plans
 - BIS data updates infrequently (monthly/quarterly) — suitable for long-term trends, not short-term trading. Country codes are ISO-2; the euro area is `XM` (`EU` is accepted as an alias). Euro members (DE, FR, IT) have no policy rate of their own
 - World Bank GDP data typically lags 1-2 years — latest year may return `None`
 - YFinance requires `yfinance` (pulls in pandas). After-hours IV may be inaccurate (bid/ask = 0) — use during market hours
@@ -372,7 +433,7 @@ Four analysis dimensions:
 - `KalshiMarket.yes_probability` is the bid/ask midpoint for a two-sided book, else the last trade, else `None`. A market with no orders is not a 50% probability
 - Deribit futures method is `get_futures_term_structure()`, not `get_futures_curve()`. Option chain method is `get_option_chain()`
 - FearGreedProvider has no API key requirement. Returns a single composite score (0-100) synthesizing 7 market price signals: stock momentum, breadth, VIX, put/call ratio, junk bond demand, volatility, safe haven demand. Score < 25 = Extreme Fear, > 75 = Extreme Greed
-- CMEFedWatchProvider is **unusable**: CME's bot protection rejects automated clients from residential and datacenter hosts alike. Don't spend a round-trip on it — go straight to Kalshi `KXFED` for the rate path
+- CMEFedWatchProvider is **unusable**: CME's bot protection rejects automated clients from residential and datacenter hosts alike. Don't spend a round-trip on it — use `FedFundsFuturesProvider().get_fed_rate_path()` for the implied rate path (monthly averages) and Kalshi `KXFED` for per-meeting contracts
 - BIS `get_credit_to_gdp()` returns the **gap** (deviation from long-run trend, e.g. US ≈ -12pp), not the raw credit-to-GDP ratio (≈ 140%). Pass `series=CREDIT_GAP_SERIES["ratio"]` if you want the level instead. A double-digit positive gap is the classic credit-bubble warning
 - EastmoneyProvider takes bare 6-digit A-share codes and resolves the exchange itself (Shanghai, Shenzhen, Beijing). Fund flow amounts are CNY and publish after the close. `main_net` = `extra_large_net` + `large_net`, i.e. institutional; `medium`/`small` are retail
 - Eastmoney throttles per source IP and is unreachable from some networks. `get_quote` and `get_history` therefore source from Tencent first and only fall back to Eastmoney; fund flow and sector rotation exist only on Eastmoney and fall back to its delay host. Bars that came from Tencent have `turnover_cny = None` and an empty `name`; the OHLCV is complete
