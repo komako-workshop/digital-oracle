@@ -85,7 +85,9 @@ def gather(
     max_workers:
         Maximum thread-pool size.  Defaults to ``len(tasks)``.
     timeout_seconds:
-        Wall-clock cap for the entire batch.  ``None`` means no limit.
+        Wall-clock cap for the entire batch.  ``None`` means no limit.  Tasks
+        still running at the deadline are reported as ``TimeoutError`` and
+        ``gather`` returns immediately instead of waiting for them.
     fail_fast:
         If ``True``, raise :class:`GatherError` as soon as any task fails.
         If ``False`` (the default), wait for every task and return partial
@@ -100,10 +102,18 @@ def gather(
         return GatherResult()
 
     effective_workers = max_workers if max_workers is not None else len(tasks)
+    effective_workers = max(1, effective_workers)
     results: dict[str, Any] = {}
     errors: dict[str, BaseException] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
+    # Deliberately not ``with ThreadPoolExecutor(...)``: leaving that block
+    # joins every worker, so a single hung task would hold the caller far past
+    # ``timeout_seconds``. We collect what finished and let stragglers run out
+    # on their own (threads cannot be killed; their results are discarded).
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=effective_workers, thread_name_prefix="digital-oracle-gather"
+    )
+    try:
         future_to_label: dict[concurrent.futures.Future[Any], str] = {
             pool.submit(fn): label for label, fn in tasks.items()
         }
@@ -125,15 +135,23 @@ def gather(
             except BaseException as exc:
                 errors[label] = exc
 
+        failed_early = fail_fast and bool(errors)
         for future in not_done:
             label = future_to_label[future]
             future.cancel()
-            errors[label] = TimeoutError(
-                f"task {label!r} did not complete within {timeout_seconds}s"
-            )
+            if failed_early:
+                reason = f"task {label!r} was abandoned because another task failed (fail_fast)"
+            else:
+                reason = f"task {label!r} did not complete within {timeout_seconds}s"
+            errors[label] = TimeoutError(reason)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     if fail_fast and errors:
-        first_label = next(iter(errors))
+        first_label = next(
+            (label for label, exc in errors.items() if not isinstance(exc, TimeoutError)),
+            next(iter(errors)),
+        )
         raise GatherError(
             f"task {first_label!r} failed: {errors[first_label]}",
             results=results,

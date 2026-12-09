@@ -131,5 +131,24 @@ class CMEFedWatchMetadataTests(unittest.TestCase):
         self.assertIn("rate_probabilities", meta.capabilities)
 
 
+class CMEBlockedTests(unittest.TestCase):
+    """CME rejects automated clients; the error has to say what to use instead."""
+
+    def test_http_block_is_reported_with_the_kalshi_alternative(self) -> None:
+        from digital_oracle.http import HttpClientError
+        from digital_oracle.providers.base import ProviderError
+
+        class BlockedClient:
+            def get_json(self, url: str, *, params: Mapping[str, object] | None = None) -> Any:
+                raise HttpClientError("request failed (HTTP 403 Forbidden)", status=403, url=url)
+
+        with self.assertRaises(ProviderError) as ctx:
+            CMEFedWatchProvider(http_client=BlockedClient()).get_probabilities()
+        message = str(ctx.exception)
+        self.assertIn("HTTP 403", message)
+        self.assertIn("KXFED", message)
+        self.assertIsInstance(ctx.exception.__cause__, HttpClientError)
+
+
 if __name__ == "__main__":
     unittest.main()

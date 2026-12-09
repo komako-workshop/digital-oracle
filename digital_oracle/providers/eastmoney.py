@@ -1,7 +1,9 @@
 """China A-share trading data via Eastmoney's public quote endpoints.
 
 Covers the signal layer Yahoo cannot reach for mainland listings: order-size
-fund flow and sector rotation. Free, keyless, JSON.
+fund flow and sector rotation. Free, keyless, JSON. Quotes and OHLCV fall back
+to (or prefer) Tencent's public quote hosts, because Eastmoney throttles hard
+by source address and is unreachable from some networks altogether.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ HISTORY_HOSTS = ("https://push2his.eastmoney.com", "https://push2delay.eastmoney
 # error, so Eastmoney is the weaker source for exactly this one call. Tencent has
 # no such limit and ships the same field order (minus turnover).
 TENCENT_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
 _TENCENT_PERIODS = {"daily": "day", "weekly": "week", "monthly": "month"}
 _TENCENT_ADJUST = {"none": "", "forward": "qfq", "backward": "hfq"}
 
@@ -62,8 +65,15 @@ _BROWSER_HEADERS = {
     "Referer": "https://quote.eastmoney.com/",
 }
 
-# Shanghai-listed prefixes; everything else on the mainland boards is Shenzhen.
+# Shanghai-listed prefixes; everything else on the mainland boards is Shenzhen
+# or Beijing, which share Eastmoney market id 0.
 _SHANGHAI_PREFIXES = ("5", "6", "9", "110", "113", "118", "132", "204")
+# Beijing Stock Exchange codes (43/83/87/88 and the newer 920 block). Checked
+# before the Shanghai list because 920xxx would otherwise match its "9".
+_BEIJING_PREFIXES = ("4", "8", "92")
+# STAR Market. Tencent quotes these in shares where every other board is in
+# lots of 100, so volumes need rescaling to stay comparable.
+_STAR_PREFIXES = ("688", "689")
 
 _KLINE_PERIODS = {"daily": "101", "weekly": "102", "monthly": "103"}
 _ADJUST_MODES = {"none": "0", "forward": "1", "backward": "2"}
@@ -85,7 +95,10 @@ def to_secid(symbol: str) -> str:
         raise ProviderError(
             f"not an A-share code: {symbol!r} (expected 6 digits, e.g. 600519 or 000977)"
         )
-    market = "1" if cleaned.startswith(_SHANGHAI_PREFIXES) else "0"
+    if cleaned.startswith(_BEIJING_PREFIXES):
+        market = "0"
+    else:
+        market = "1" if cleaned.startswith(_SHANGHAI_PREFIXES) else "0"
     return f"{market}.{cleaned}"
 
 
@@ -223,9 +236,10 @@ def _payload(response: object) -> Mapping[str, Any]:
 class EastmoneyProvider(SignalProvider):
     """A-share quotes, OHLCV history, order-size fund flow and sector rotation.
 
-    Quotes, fund flow and sector rotation come from Eastmoney. ``get_history``
-    prefers Tencent and only falls back to Eastmoney, because push2his is the
-    host Eastmoney throttles hardest and its delay host does not serve klines.
+    Fund flow and sector rotation come from Eastmoney — nobody else publishes
+    them. ``get_quote`` and ``get_history`` prefer Tencent and only fall back to
+    Eastmoney, because Eastmoney throttles its quote hosts by source address
+    and its delay host does not serve klines.
     """
 
     provider_id: str = "eastmoney"
@@ -247,6 +261,12 @@ class EastmoneyProvider(SignalProvider):
         self.http_client: JsonHttpClient = http_client or UrllibJsonClient(
             headers=_BROWSER_HEADERS,
             proxy_pool=proxy_pool if proxy_pool is not None else ProxyPool.from_env(*_PROXY_ENV),
+            # A throttled Eastmoney host answers 502 (or just hangs up)
+            # instantly; retrying it is what keeps the throttle alive. The
+            # host chain and the Tencent fallback are the retry here.
+            timeout_seconds=10.0,
+            retry_attempts=1,
+            retry_statuses=(),
         )
         self.cache = cache if cache is not None else TTLCache()
         self._host_down_until: dict[str, float] = {}
@@ -306,6 +326,34 @@ class EastmoneyProvider(SignalProvider):
         self._host_down_until.pop(host, None)
 
     def get_quote(self, query: EastmoneyQuoteQuery) -> EastmoneyQuote:
+        """Live quote: Tencent first, Eastmoney as the fallback.
+
+        Same reasoning as ``get_history``. Eastmoney's realtime hosts throttle
+        by source address and are unreachable from some networks outright (a
+        blocked host can hold a connection open until the timeout), while
+        Tencent serves the same fields in real time without a limit.
+        """
+        to_secid(query.symbol)  # reject a malformed code before any request
+        sources = [("Tencent", self._tencent_quote), ("Eastmoney", self._eastmoney_quote)]
+        if self._host_down_until.get(TENCENT_QUOTE_URL, 0.0) > time.monotonic():
+            sources.reverse()
+        failures = []
+        for label, fetch_quote in sources:
+            try:
+                quote = fetch_quote(query)
+            except Exception as exc:  # noqa: BLE001 — try the other source, report both
+                if label == "Tencent" and not isinstance(exc, _NoQuoteError):
+                    self._mark_host_down(TENCENT_QUOTE_URL)
+                failures.append(f"{label}: {type(exc).__name__}: {exc}")
+                continue
+            if label == "Tencent":
+                self._mark_host_up(TENCENT_QUOTE_URL)
+            return quote
+        raise ProviderError(
+            f"no quote source could price {query.symbol!r} — " + "; ".join(failures)
+        )
+
+    def _eastmoney_quote(self, query: EastmoneyQuoteQuery) -> EastmoneyQuote:
         data = self._fetch(
             LIVE_HOSTS,
             QUOTE_PATH,
@@ -334,6 +382,14 @@ class EastmoneyProvider(SignalProvider):
             market_cap_cny=_coerce_float(data.get("f116")),
             float_market_cap_cny=_coerce_float(data.get("f117")),
         )
+
+    def _tencent_quote(self, query: EastmoneyQuoteQuery) -> EastmoneyQuote:
+        get_text = getattr(self.http_client, "get_text", None)
+        if get_text is None:
+            raise ProviderError("the injected http client cannot fetch text (no get_text)")
+        url = TENCENT_QUOTE_URL + to_tencent_symbol(query.symbol)
+        body = self.cache.get_or_call(("text", url), QUOTE_TTL_SECONDS, lambda: get_text(url))
+        return _tencent_quote(body)
 
     def get_history(self, query: EastmoneyKlineQuery) -> EastmoneyKline:
         period = _KLINE_PERIODS.get(query.period)
@@ -369,7 +425,10 @@ class EastmoneyProvider(SignalProvider):
                 },
             )
             bars = _tencent_bars(
-                payload, _TENCENT_PERIODS[query.period], _TENCENT_ADJUST[query.adjust]
+                payload,
+                _TENCENT_PERIODS[query.period],
+                _TENCENT_ADJUST[query.adjust],
+                code=to_secid(query.symbol).partition(".")[2],
             )
             self._mark_host_up(TENCENT_KLINE_URL)
             return EastmoneyKline(
@@ -503,12 +562,80 @@ class EastmoneyProvider(SignalProvider):
 
 
 def to_tencent_symbol(symbol: str) -> str:
-    """``600519`` -> ``sh600519``, ``002156`` -> ``sz002156``."""
+    """``600519`` -> ``sh600519``, ``002156`` -> ``sz002156``, ``920819`` -> ``bj920819``."""
     market, _, code = to_secid(symbol).partition(".")
-    return ("sh" if market == "1" else "sz") + code
+    if market == "1":
+        return "sh" + code
+    if code.startswith(_BEIJING_PREFIXES) or symbol.strip().upper().endswith(".BJ"):
+        return "bj" + code
+    return "sz" + code
 
 
-def _tencent_bars(payload: object, period: str, adjust: str) -> tuple[EastmoneyBar, ...]:
+def _tencent_volume_lots(code: str, raw: object) -> int | None:
+    """Tencent volume as lots of 100 shares, whatever unit the board is quoted in."""
+    volume = _coerce_float(raw)
+    if volume is None:
+        return None
+    if code.startswith(_STAR_PREFIXES):
+        volume /= 100.0
+    return int(round(volume))
+
+
+class _NoQuoteError(ProviderError):
+    """The source answered, but has no such listing — not a host failure."""
+
+
+def _scaled_up(raw: object, factor: float) -> float | None:
+    value = _coerce_float(raw)
+    return None if value is None else round(value * factor, 2)
+
+
+def _tencent_quote(body: object) -> EastmoneyQuote:
+    """Parse Tencent's ``v_sh600519="1~name~code~last~..."`` quote line.
+
+    Field positions are fixed by the wire format. Tencent reports turnover in
+    units of 10k CNY and market cap in units of 100M CNY; both are converted
+    so the result matches what Eastmoney returns for the same listing.
+    """
+    if not isinstance(body, str):
+        raise ProviderParseError("expected Tencent quote response to be text")
+    _, quoted, payload = body.partition('="')
+    if not quoted or "none_match" in body:
+        raise _NoQuoteError(
+            "Tencent returned no quote — the code may be delisted, suspended, "
+            "or not a mainland listing"
+        )
+    parts = payload.split('"', 1)[0].split("~")
+    if len(parts) < 47:
+        raise ProviderParseError(
+            f"expected at least 47 fields in Tencent quote, got {len(parts)}"
+        )
+    # Field 35 is "last/volume/turnover" with turnover in exact CNY; field 37
+    # is the same figure rounded to 10k CNY.
+    exact_turnover = _coerce_float(parts[35].rpartition("/")[2])
+    return EastmoneyQuote(
+        symbol=parts[2],
+        name=parts[1],
+        last=_coerce_float(parts[3]),
+        prev_close=_coerce_float(parts[4]),
+        open=_coerce_float(parts[5]),
+        high=_coerce_float(parts[33]),
+        low=_coerce_float(parts[34]),
+        change=_coerce_float(parts[31]),
+        change_pct=_coerce_float(parts[32]),
+        volume_lots=_tencent_volume_lots(parts[2], parts[36]),
+        turnover_cny=exact_turnover if exact_turnover is not None else _scaled_up(parts[37], 1e4),
+        turnover_rate_pct=_coerce_float(parts[38]),
+        pe_ttm=_coerce_float(parts[39]),
+        pb=_coerce_float(parts[46]),
+        market_cap_cny=_scaled_up(parts[45], 1e8),
+        float_market_cap_cny=_scaled_up(parts[44], 1e8),
+    )
+
+
+def _tencent_bars(
+    payload: object, period: str, adjust: str, *, code: str = ""
+) -> tuple[EastmoneyBar, ...]:
     if not isinstance(payload, Mapping):
         raise ProviderParseError("expected Tencent response to be an object")
     data = payload.get("data")
@@ -517,7 +644,10 @@ def _tencent_bars(payload: object, period: str, adjust: str) -> tuple[EastmoneyB
     quote = next(iter(data.values()))
     if not isinstance(quote, Mapping):
         raise ProviderParseError("expected Tencent 'data' entry to be an object")
-    rows = quote.get(f"{adjust}{period}")
+    # A listing with no dividend or split in the window has nothing to adjust,
+    # and Tencent then ships only the plain series ("day") even when "qfqday"
+    # was requested. The two are identical in that case.
+    rows = quote.get(f"{adjust}{period}") or quote.get(period)
     if not isinstance(rows, Sequence) or not rows:
         raise ProviderError("Tencent returned no bars for this code")
     bars = []
@@ -531,7 +661,7 @@ def _tencent_bars(payload: object, period: str, adjust: str) -> tuple[EastmoneyB
                 close=_coerce_float(row[2]),
                 high=_coerce_float(row[3]),
                 low=_coerce_float(row[4]),
-                volume_lots=_coerce_int(_coerce_float(row[5])),
+                volume_lots=_tencent_volume_lots(code, row[5]),
                 turnover_cny=None,  # Tencent does not ship turnover on this endpoint
             )
         )

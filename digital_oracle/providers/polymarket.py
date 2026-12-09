@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
-from digital_oracle.http import JsonHttpClient, UrllibJsonClient
+from digital_oracle.http import HttpClientError, JsonHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float, _coerce_int
 from .base import ProviderParseError, SignalProvider
@@ -31,6 +32,16 @@ def _json_list(value: object, *, field_name: str) -> list[object]:
         if isinstance(decoded, list):
             return decoded
     raise ProviderParseError(f"unexpected {field_name} type: {type(value).__name__}")
+
+
+def _keyword_tokens(text: str) -> list[str]:
+    """``"fed-decision"`` / ``"Fed decision"`` -> ``["fed", "decision"]``."""
+    return [token for token in re.split(r"[^a-z0-9]+", text.lower()) if token]
+
+
+def _matches_keywords(event: "PolymarketEvent", tokens: list[str]) -> bool:
+    haystack = f"{event.title} {event.slug}".lower()
+    return all(token in haystack for token in tokens)
 
 
 def _normalize_event_order(order: str | None) -> str | None:
@@ -177,7 +188,9 @@ class PolymarketEventQuery:
     order: str | None = "volume_24hr"
     ascending: bool = False
     slug: str | None = None
-    slug_contains: str | None = None  # client-side filter on event slug/title
+    # Keyword search: every word must appear in the event slug or title
+    # ("fed-decision" and "fed decision" are equivalent).
+    slug_contains: str | None = None
     tag_slug: str | None = None  # server-side tag filter (e.g. "bitcoin", "ukraine")
     tag_id: int | None = None
     title_contains: str | None = None  # client-side filter on event title
@@ -192,13 +205,19 @@ class PolymarketProvider(SignalProvider):
         self.http_client = http_client or UrllibJsonClient()
 
     def list_events(self, query: PolymarketEventQuery | None = None) -> list[PolymarketEvent]:
+        """List events, optionally narrowed by keyword (``slug_contains``).
+
+        Keyword lookups run in two passes. First the keyword is tried as a
+        server-side tag, which is exact for single-topic words ("bitcoin",
+        "taiwan"). Most phrases are not tags though ("fed-decision",
+        "president-2028", even "recession" only partly), and the tag pass used
+        to return an empty list for them without any error. So when it comes
+        back short, the result is topped up from Polymarket's full-text search.
+        """
         query = query or PolymarketEventQuery()
 
-        # Determine server-side tag filter.
-        # If tag_slug is explicitly set, use it directly.
-        # If slug_contains is set but tag_slug is not, try it as a tag_slug
-        # (works for common tags like "bitcoin", "ukraine", "taiwan")
-        # and also apply client-side title/slug filtering as fallback.
+        # If tag_slug is explicitly set, use it directly. Otherwise try
+        # slug_contains as the tag.
         effective_tag = query.tag_slug
         if effective_tag is None and query.slug_contains:
             effective_tag = query.slug_contains
@@ -221,18 +240,84 @@ class PolymarketProvider(SignalProvider):
             raise ProviderParseError("expected events payload to be a list")
         events = [self._parse_event(item) for item in payload]
 
-        # Client-side filtering: slug_contains matches against title and slug.
-        if query.slug_contains:
-            needle = query.slug_contains.strip().lower()
-            events = [
-                e for e in events
-                if needle in e.title.lower() or needle in e.slug.lower()
-            ]
+        keywords = _keyword_tokens(query.slug_contains) if query.slug_contains else []
+        if keywords:
+            events = [event for event in events if _matches_keywords(event, keywords)]
+            if len(events) < query.limit and query.offset == 0 and query.slug is None:
+                events = self._top_up_from_search(events, keywords, query)
 
         if query.title_contains:
             needle = query.title_contains.strip().lower()
             events = [e for e in events if needle in e.title.lower()]
         return events
+
+    def search_events(
+        self,
+        text: str,
+        *,
+        limit: int = 10,
+        include_closed: bool = False,
+    ) -> list[PolymarketEvent]:
+        """Full-text search over events, in Polymarket's own relevance order.
+
+        Use this for free-form questions ("US recession", "Taiwan blockade").
+        Results are not filtered client-side, so loosely related events can
+        appear — check titles before quoting a probability.
+        """
+        payload = self.http_client.get_json(
+            f"{GAMMA_BASE_URL}/public-search",
+            params={
+                "q": text,
+                "limit_per_type": limit,
+                "events_status": None if include_closed else "active",
+            },
+        )
+        if not isinstance(payload, Mapping):
+            raise ProviderParseError("expected search payload to be an object")
+        raw_events = payload.get("events")
+        if raw_events is None:
+            return []
+        if not isinstance(raw_events, list):
+            raise ProviderParseError("expected search payload.events to be a list")
+        events = [self._parse_event(item) for item in raw_events if isinstance(item, Mapping)]
+        if not include_closed:
+            events = [event for event in events if not event.closed]
+        return events[: max(0, limit)]
+
+    def _top_up_from_search(
+        self,
+        events: list[PolymarketEvent],
+        keywords: list[str],
+        query: PolymarketEventQuery,
+    ) -> list[PolymarketEvent]:
+        try:
+            found = self.search_events(
+                " ".join(keywords),
+                limit=query.limit,
+                include_closed=query.closed is not False,
+            )
+        except (HttpClientError, ProviderParseError):
+            # Best-effort second pass: never lose the tag results over it.
+            return events
+
+        seen = {event.slug for event in events}
+        merged = list(events)
+        for event in found:
+            if event.slug in seen or not _matches_keywords(event, keywords):
+                continue
+            if query.active is not None and event.active != query.active:
+                continue
+            if query.closed is not None and event.closed != query.closed:
+                continue
+            seen.add(event.slug)
+            merged.append(event)
+
+        if _normalize_event_order(query.order) == "volume24hr":
+            merged.sort(
+                key=lambda event: (event.volume_24hr or 0.0, event.volume or 0.0),
+                reverse=not query.ascending,
+            )
+        return merged[: query.limit]
 
     def get_event(self, slug: str) -> PolymarketEvent | None:
         payload = self.http_client.get_json(

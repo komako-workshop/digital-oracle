@@ -21,34 +21,34 @@ SAMPLE_GOLD_RECORDS: list[dict[str, Any]] = [
         "report_date_as_yyyy_mm_dd": "2026-03-04T00:00:00.000",
         "commodity_name": "GOLD",
         "open_interest_all": "550000",
-        "prod_merc_positions_long_all": "80000",
-        "prod_merc_positions_short_all": "195000",
+        "prod_merc_positions_long": "80000",
+        "prod_merc_positions_short": "195000",
         "swap_positions_long_all": "60000",
         "swap__positions_short_all": "72000",
         "swap__positions_spread_all": "35000",
         "m_money_positions_long_all": "180000",
         "m_money_positions_short_all": "45000",
-        "m_money_positions_spread_all": "28000",
-        "other_rept_positions_long_all": "52000",
-        "other_rept_positions_short_all": "41000",
-        "other_rept_positions_spread_all": "15000",
+        "m_money_positions_spread": "28000",
+        "other_rept_positions_long": "52000",
+        "other_rept_positions_short": "41000",
+        "other_rept_positions_spread": "15000",
     },
     {
         "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
         "report_date_as_yyyy_mm_dd": "2026-02-25T00:00:00.000",
         "commodity_name": "GOLD",
         "open_interest_all": "540000",
-        "prod_merc_positions_long_all": "78000",
-        "prod_merc_positions_short_all": "190000",
+        "prod_merc_positions_long": "78000",
+        "prod_merc_positions_short": "190000",
         "swap_positions_long_all": "58000",
         "swap__positions_short_all": "70000",
         "swap__positions_spread_all": "33000",
         "m_money_positions_long_all": "175000",
         "m_money_positions_short_all": "48000",
-        "m_money_positions_spread_all": "26000",
-        "other_rept_positions_long_all": "50000",
-        "other_rept_positions_short_all": "40000",
-        "other_rept_positions_spread_all": "14000",
+        "m_money_positions_spread": "26000",
+        "other_rept_positions_long": "50000",
+        "other_rept_positions_short": "40000",
+        "other_rept_positions_spread": "14000",
     },
 ]
 
@@ -58,17 +58,17 @@ SAMPLE_CRUDE_RECORDS: list[dict[str, Any]] = [
         "report_date_as_yyyy_mm_dd": "2026-03-04T00:00:00.000",
         "commodity_name": "CRUDE OIL, LIGHT SWEET",
         "open_interest_all": "1800000",
-        "prod_merc_positions_long_all": "350000",
-        "prod_merc_positions_short_all": "520000",
+        "prod_merc_positions_long": "350000",
+        "prod_merc_positions_short": "520000",
         "swap_positions_long_all": "250000",
         "swap__positions_short_all": "310000",
         "swap__positions_spread_all": "120000",
         "m_money_positions_long_all": "420000",
         "m_money_positions_short_all": "110000",
-        "m_money_positions_spread_all": "90000",
-        "other_rept_positions_long_all": "100000",
-        "other_rept_positions_short_all": "85000",
-        "other_rept_positions_spread_all": "40000",
+        "m_money_positions_spread": "90000",
+        "other_rept_positions_long": "100000",
+        "other_rept_positions_short": "85000",
+        "other_rept_positions_spread": "40000",
     },
 ]
 
@@ -165,11 +165,12 @@ class CftcCotProviderTests(unittest.TestCase):
         self.assertIn("$where", params)
         self.assertIn("GOLD", str(params["$where"]))
 
-    def test_query_passes_limit(self) -> None:
-        self.provider.list_reports(CftcCotQuery(commodity_name="GOLD", limit=5))
+    def test_raw_query_passes_limit(self) -> None:
+        self.provider.list_reports(CftcCotQuery(commodity_name="GOLD", limit=5, primary_only=False))
         _, params = self.fake_client.calls[-1]
         assert params is not None
         self.assertEqual(params["$limit"], 5)
+        self.assertEqual(params["$where"], "commodity_name like '%GOLD%'")
 
     def test_query_passes_order_desc(self) -> None:
         self.provider.list_reports(CftcCotQuery(commodity_name="GOLD"))
@@ -177,8 +178,13 @@ class CftcCotProviderTests(unittest.TestCase):
         assert params is not None
         self.assertEqual(params["$order"], "report_date_as_yyyy_mm_dd DESC")
 
-    def test_query_without_commodity_name_omits_where(self) -> None:
+    def test_query_without_commodity_name_has_no_commodity_filter(self) -> None:
         self.provider.list_reports(CftcCotQuery())
+        _, params = self.fake_client.calls[-1]
+        assert params is not None
+        self.assertNotIn("commodity_name", str(params["$where"]))
+
+        self.provider.list_reports(CftcCotQuery(primary_only=False))
         _, params = self.fake_client.calls[-1]
         assert params is not None
         self.assertNotIn("$where", params)
@@ -254,6 +260,128 @@ class CftcCotProviderTests(unittest.TestCase):
         self.assertEqual(r.mm_short, 0)
         self.assertEqual(r.mm_net, 0)
         self.assertEqual(r.prod_net, 0)
+
+
+def _row(date_str: str, market: str, commodity: str, open_interest: int, **extra: str) -> dict[str, str]:
+    row = {
+        "market_and_exchange_names": market,
+        "report_date_as_yyyy_mm_dd": f"{date_str}T00:00:00.000",
+        "commodity_name": commodity,
+        "open_interest_all": str(open_interest),
+    }
+    row.update(extra)
+    return row
+
+
+class WindowClient:
+    """Returns ``rows`` for windowed queries and ``fallback`` for un-windowed ones."""
+
+    def __init__(self, rows: list[dict[str, str]], fallback: list[dict[str, str]] | None = None) -> None:
+        self.rows = rows
+        self.fallback = fallback or []
+        self.calls: list[Mapping[str, object]] = []
+
+    def get_json(self, url: str, *, params: Mapping[str, object] | None = None) -> Any:
+        assert params is not None
+        self.calls.append(params)
+        windowed = "report_date_as_yyyy_mm_dd >=" in str(params.get("$where", ""))
+        return list(self.rows if windowed else self.fallback)
+
+
+class CftcLiveColumnTests(unittest.TestCase):
+    """Column names as the API serves them — several do not end in ``_all``."""
+
+    LIVE_ROW = {
+        "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+        "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+        "commodity_name": "GOLD",
+        "open_interest_all": "349733",
+        "prod_merc_positions_long": "12686",
+        "prod_merc_positions_short": "13231",
+        "swap_positions_long_all": "25156",
+        "swap__positions_short_all": "196201",
+        "swap__positions_spread_all": "12797",
+        "m_money_positions_long_all": "120824",
+        "m_money_positions_short_all": "28530",
+        "m_money_positions_spread": "33566",
+        "other_rept_positions_long": "84178",
+        "other_rept_positions_short": "25234",
+        "other_rept_positions_spread": "20069",
+    }
+
+    def test_every_position_field_is_populated(self) -> None:
+        report = CftcCotProvider(http_client=WindowClient([self.LIVE_ROW])).list_reports(
+            CftcCotQuery(commodity_name="GOLD")
+        )[0]
+        self.assertEqual((report.prod_long, report.prod_short), (12686, 13231))
+        self.assertEqual(report.prod_net, -545)
+        self.assertEqual((report.mm_long, report.mm_short, report.mm_spread), (120824, 28530, 33566))
+        self.assertEqual(report.mm_net, 92294)
+        self.assertEqual((report.swap_long, report.swap_short, report.swap_spread), (25156, 196201, 12797))
+        self.assertEqual((report.other_long, report.other_short, report.other_spread), (84178, 25234, 20069))
+        self.assertEqual(report.open_interest, 349733)
+
+    def test_selected_columns_cover_everything_the_parser_reads(self) -> None:
+        from digital_oracle.providers.cftc import _SELECT_COLUMNS
+
+        self.assertEqual(set(_SELECT_COLUMNS), set(self.LIVE_ROW))
+
+
+class CftcPrimaryContractTests(unittest.TestCase):
+    """The primary contract has to be chosen among *all* contracts of a date."""
+
+    def test_one_report_per_date_for_the_requested_number_of_dates(self) -> None:
+        rows = []
+        for day in ("2026-12-01", "2026-11-24", "2026-11-17"):
+            rows.append(_row(day, "MICRO GOLD - COMEX", "GOLD", 63_000))
+            rows.append(_row(day, "GOLD - COMEX", "GOLD", 349_000))
+        client = WindowClient(rows)
+        reports = CftcCotProvider(http_client=client).list_reports(CftcCotQuery(commodity_name="GOLD", limit=2))
+
+        self.assertEqual([r.report_date for r in reports], ["2026-12-01", "2026-11-24"])
+        self.assertTrue(all(r.market_name == "GOLD - COMEX" for r in reports))
+
+    def test_window_query_shape(self) -> None:
+        client = WindowClient([_row("2026-12-01", "GOLD - COMEX", "GOLD", 1)])
+        CftcCotProvider(http_client=client).list_reports(CftcCotQuery(commodity_name="gold", limit=4))
+        params = client.calls[0]
+        where = str(params["$where"])
+        self.assertIn("commodity_name like '%GOLD%'", where)
+        self.assertIn("report_date_as_yyyy_mm_dd >= '", where)
+        self.assertGreater(params["$limit"], 1000)
+        self.assertIn("prod_merc_positions_long", str(params["$select"]))
+        self.assertEqual(len(client.calls), 1)
+
+    def test_exact_commodity_wins_over_a_larger_substring_match(self) -> None:
+        rows = [
+            _row("2026-12-01", "PROPANE - ICE", "NATURAL GAS LIQUIDS", 9_000_000),
+            _row("2026-12-01", "NAT GAS NYME", "NATURAL GAS", 1_500_000),
+        ]
+        reports = CftcCotProvider(http_client=WindowClient(rows)).list_reports(
+            CftcCotQuery(commodity_name="natural gas")
+        )
+        self.assertEqual([r.market_name for r in reports], ["NAT GAS NYME"])
+
+    def test_substring_match_is_used_when_nothing_matches_exactly(self) -> None:
+        rows = [
+            _row("2026-12-01", "WTI-PHYSICAL - NYMEX", "CRUDE OIL", 1_850_000),
+            _row("2026-12-01", "SOYBEAN OIL - CBOT", "SOYBEAN OIL", 600_000),
+        ]
+        reports = CftcCotProvider(http_client=WindowClient(rows)).list_reports(CftcCotQuery(commodity_name="OIL"))
+        self.assertEqual([r.commodity for r in reports], ["CRUDE OIL"])
+
+    def test_falls_back_to_latest_rows_when_the_window_is_empty(self) -> None:
+        stale = [_row("2025-09-23", "GOLD - COMEX", "GOLD", 400_000)]
+        client = WindowClient([], fallback=stale)
+        reports = CftcCotProvider(http_client=client).list_reports(CftcCotQuery(commodity_name="GOLD", limit=4))
+        self.assertEqual([r.report_date for r in reports], ["2025-09-23"])
+        self.assertEqual(len(client.calls), 2)
+        self.assertNotIn("report_date_as_yyyy_mm_dd >=", str(client.calls[1]["$where"]))
+
+    def test_quote_in_commodity_name_is_escaped(self) -> None:
+        client = WindowClient([])
+        CftcCotProvider(http_client=client).list_reports(CftcCotQuery(commodity_name="O'NEIL"))
+        self.assertIn("O''NEIL", str(client.calls[0]["$where"]))
 
 
 if __name__ == "__main__":

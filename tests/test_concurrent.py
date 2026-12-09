@@ -181,5 +181,50 @@ class TestGatherResult(unittest.TestCase):
             r.ok = False  # type: ignore[misc]
 
 
+class TestGatherDeadline(unittest.TestCase):
+    """``timeout_seconds`` has to bound the caller's wait, not just label errors."""
+
+    def test_returns_at_the_deadline_instead_of_joining_slow_tasks(self):
+        release = threading.Event()
+
+        def stuck():
+            release.wait(timeout=5)
+            return "late"
+
+        start = time.monotonic()
+        try:
+            result = gather({"stuck": stuck, "quick": lambda: 1}, timeout_seconds=0.2)
+            elapsed = time.monotonic() - start
+        finally:
+            release.set()
+
+        self.assertLess(elapsed, 2.0, "gather must not wait for the stuck task")
+        self.assertEqual(result.get("quick"), 1)
+        self.assertIsInstance(result.errors["stuck"], TimeoutError)
+        self.assertIn("did not complete within 0.2s", str(result.errors["stuck"]))
+        self.assertFalse(result.ok)
+
+    def test_fail_fast_reports_the_real_failure_not_an_abandoned_task(self):
+        release = threading.Event()
+
+        def stuck():
+            release.wait(timeout=5)
+
+        def bad():
+            raise ValueError("boom")
+
+        try:
+            with self.assertRaises(GatherError) as ctx:
+                gather({"stuck": stuck, "bad": bad}, fail_fast=True)
+        finally:
+            release.set()
+
+        self.assertIn("'bad'", str(ctx.exception))
+        self.assertIn("abandoned", str(ctx.exception.errors["stuck"]))
+
+    def test_zero_max_workers_is_clamped(self):
+        self.assertEqual(gather({"a": lambda: 1}, max_workers=0).get("a"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

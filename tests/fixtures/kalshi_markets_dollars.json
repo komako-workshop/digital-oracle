@@ -1,0 +1,46 @@
+{
+  "cursor": "",
+  "markets": [
+    {
+      "ticker": "KXFED-27APR-T4.50",
+      "event_ticker": "KXFED-27APR",
+      "market_type": "binary",
+      "status": "active",
+      "title": "Will the upper bound of the federal funds rate be above 4.50% following the Fed's Apr 28, 2027 meeting?",
+      "subtitle": "4.50%",
+      "yes_sub_title": "Above 4.50%",
+      "no_sub_title": "Above 4.50%",
+      "yes_bid_dollars": "0.4700",
+      "yes_ask_dollars": "0.6200",
+      "no_bid_dollars": "0.3800",
+      "no_ask_dollars": "0.5300",
+      "last_price_dollars": "0.5400",
+      "volume_fp": "5867.95",
+      "volume_24h_fp": "12.00",
+      "open_interest_fp": "3120.40",
+      "strike_type": "greater",
+      "floor_strike": 4.5,
+      "open_time": "2026-09-18T15:00:00Z",
+      "close_time": "2027-04-28T17:55:00Z",
+      "expiration_time": "2027-05-05T18:05:00Z",
+      "rules_primary": "If the upper bound of the federal funds target range is above 4.50%, the market resolves to Yes."
+    },
+    {
+      "ticker": "KXFED-27APR-T6.00",
+      "event_ticker": "KXFED-27APR",
+      "market_type": "binary",
+      "status": "active",
+      "title": "Will the upper bound of the federal funds rate be above 6.00% following the Fed's Apr 28, 2027 meeting?",
+      "yes_bid_dollars": "0.0000",
+      "yes_ask_dollars": "1.0000",
+      "no_bid_dollars": "0.0000",
+      "no_ask_dollars": "1.0000",
+      "last_price_dollars": "0.0000",
+      "volume_fp": "0.00",
+      "volume_24h_fp": "0.00",
+      "open_interest_fp": "0.00",
+      "strike_type": "greater",
+      "floor_strike": 6
+    }
+  ]
+}

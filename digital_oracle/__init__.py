@@ -56,6 +56,8 @@ from .providers import (
     KalshiOrderBook,
     KalshiOrderLevel,
     KalshiProvider,
+    KalshiSeries,
+    KalshiSeriesQuery,
     OptionContract,
     OptionGreeks,
     OptionsChain,
@@ -93,10 +95,14 @@ from .providers import (
     black_scholes_greeks,
     to_secid,
 )
+from ._version import __version__
 from .concurrent import GatherError, GatherResult, gather
+from .http import HttpClientError, UrllibJsonClient
+from .providers.base import ProviderError, ProviderParseError
 from .snapshots import RecordingHttpClient, ReplayHttpClient, SnapshotMissError
 
 __all__ = [
+    "__version__",
     "BisCreditGap",
     "BisCreditGapQuery",
     "BisPolicyRate",
@@ -150,12 +156,15 @@ __all__ = [
     "FedRateProb",
     "GatherError",
     "GatherResult",
+    "HttpClientError",
     "KalshiEvent",
     "KalshiMarket",
     "KalshiMarketQuery",
     "KalshiOrderBook",
     "KalshiOrderLevel",
     "KalshiProvider",
+    "KalshiSeries",
+    "KalshiSeriesQuery",
     "OptionContract",
     "OptionGreeks",
     "OptionsChain",
@@ -171,13 +180,16 @@ __all__ = [
     "PriceBar",
     "PriceHistory",
     "PriceHistoryQuery",
+    "ProviderError",
     "ProviderMetadata",
+    "ProviderParseError",
     "RecordingHttpClient",
     "ReplayHttpClient",
     "SignalProvider",
     "SnapshotMissError",
     "StooqProvider",
     "USTreasuryProvider",
+    "UrllibJsonClient",
     "WebPageContent",
     "WebPageQuery",
     "WebSearchProvider",

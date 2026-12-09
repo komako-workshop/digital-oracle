@@ -1,490 +1,542 @@
-# Provider API 速查
+# Provider API Reference
 
-所有 provider 零 API key。YahooPriceProvider 和 YFinanceProvider 需要 `pip install yfinance`。
+Every provider is keyless. `YahooPriceProvider` and `YFinanceProvider` need the
+`yfinance` package; the other twelve use only the Python standard library.
 
 ```python
 from digital_oracle import (
     PolymarketProvider, PolymarketEventQuery,
-    KalshiProvider, KalshiMarketQuery,
-    YahooPriceProvider, PriceHistoryQuery,   # pip install yfinance
+    KalshiProvider, KalshiMarketQuery, KalshiSeriesQuery,
+    YahooPriceProvider, PriceHistoryQuery,   # needs yfinance
+    YFinanceProvider, OptionsChainQuery,     # needs yfinance
     DeribitProvider, DeribitFuturesCurveQuery, DeribitOptionChainQuery,
     USTreasuryProvider, YieldCurveQuery, ExchangeRateQuery,
-    WebSearchProvider,
     CftcCotProvider, CftcCotQuery,
     CoinGeckoProvider, CoinGeckoPriceQuery, CoinGeckoMarketQuery,
     EdgarProvider, EdgarInsiderQuery, EdgarSearchQuery,
     BisProvider, BisRateQuery, BisCreditGapQuery,
     WorldBankProvider, WorldBankQuery,
-    YFinanceProvider, OptionsChainQuery,      # pip install yfinance
     FearGreedProvider,
     EastmoneyProvider, EastmoneyQuoteQuery, EastmoneyKlineQuery,
     EastmoneyFundFlowQuery, EastmoneySectorFlowQuery,
-    CMEFedWatchProvider,                      # 当前被 CME 反爬 403，改用 Kalshi KXFED
+    WebSearchProvider, WebSearchQuery, WebPageQuery,
+    gather, ProviderError, HttpClientError,
 )
 ```
 
+Contents: [Polymarket](#polymarketprovider) · [Kalshi](#kalshiprovider) ·
+[Yahoo prices](#yahoopriceprovider) · [Options](#yfinanceprovider) ·
+[Deribit](#deribitprovider) · [US Treasury](#ustreasuryprovider) ·
+[CFTC COT](#cftccotprovider) · [CoinGecko](#coingeckoprovider) ·
+[SEC EDGAR](#edgarprovider) · [BIS](#bisprovider) ·
+[World Bank](#worldbankprovider) · [Fear & Greed](#feargreedprovider) ·
+[Eastmoney (A-share)](#eastmoneyprovider) · [Web search](#websearchprovider) ·
+[Running in parallel](#gather) · [Errors](#errors) ·
+[Unavailable / legacy](#unavailable-and-legacy)
+
 ## PolymarketProvider
 
-预测市场。搜索事件合约，获取概率定价和 orderbook。
+Prediction market. Find event contracts, read their probabilities and order books.
 
 ```python
-p = PolymarketProvider()
+pm = PolymarketProvider()
 
-# 搜索事件（slug_contains 很模糊，搜到后要按标题关键词二次过滤）
-events = p.list_events(PolymarketEventQuery(
-    slug_contains="russia",    # 模糊搜索
-    limit=20,                  # 返回条数
-    active=True,               # 仅活跃事件
-    closed=False,              # 排除已关闭
+# Keyword lookup. Every word must appear in the event slug or title;
+# "fed-decision" and "fed decision" are equivalent. The keyword is tried as a
+# server-side tag first, then topped up from full-text search.
+events = pm.list_events(PolymarketEventQuery(
+    slug_contains="recession",
+    limit=20,                  # max events returned
+    active=True,               # only live events (default)
+    closed=False,              # exclude resolved events (default)
+    order="volume_24hr",       # default; also "volume", "liquidity", "end_date"
 ))
-# 返回 list[PolymarketEvent]
-# event.title, event.slug, event.volume, event.markets
-# market.question, market.yes_probability, market.outcomes
+# -> list[PolymarketEvent]
+# event.title, event.slug, event.volume, event.volume_24hr, event.liquidity
+# event.markets -> tuple[PolymarketMarket, ...]
+# event.primary_market() -> the live market with the most 24h volume
+# market.question, market.yes_probability, market.best_bid, market.best_ask
+# market.outcomes -> tuple[OutcomeQuote(name, probability, token_id), ...]
+# market.probability_for("Yes"), market.token_id_for("Yes")
 
-# 按 slug 精确获取单个事件
-event = p.get_event("russia-x-ukraine-ceasefire-by-march-31-2026")
-# 返回 PolymarketEvent | None
+# Other filters: tag_slug="bitcoin" (exact tag), title_contains="...", slug="exact-slug"
 
-# 获取 orderbook（需要 token_id，从 market.outcomes[i].token_id 获取）
-book = p.get_order_book(token_id="...")
-# book.best_bid, book.best_ask, book.spread
+# Free-text search, in Polymarket's relevance order. Results are NOT filtered
+# client-side, so loosely related events can appear — read the titles.
+events = pm.search_events("China invade Taiwan", limit=5, include_closed=False)
+
+# One event by exact slug (take the slug from a list/search result)
+event = pm.get_event(events[0].slug)   # -> PolymarketEvent | None
+
+# Order book for one outcome token
+book = pm.get_order_book(token_id=event.markets[0].token_id_for("Yes"))
+# book.best_bid, book.best_ask, book.spread, book.bids, book.asks
 ```
+
+`yes_probability` is `None` for markets whose outcomes are not Yes/No (e.g.
+team names); read `market.outcomes` instead. Discount contracts with less than
+roughly 100K USD of volume.
 
 ## KalshiProvider
 
-美国监管的事件合约市场。按 series/event ticker 组织。
+US-regulated event contracts, organised as series → events → markets.
 
 ```python
-k = KalshiProvider()
+kalshi = KalshiProvider()
 
-# 列出市场（按 series_ticker 过滤）
-markets = k.list_markets(KalshiMarketQuery(series_ticker="KXFED", limit=10))
-# 返回 list[KalshiMarket]
-# market.ticker, market.title, market.yes_probability, market.volume
+# Step 1 — find the series ticker. There is no keyword search over markets.
+series = kalshi.list_series(KalshiSeriesQuery(
+    category="Economics",        # strongly recommended; the full catalogue is ~20 MB
+    title_contains="recession",  # every word must be in the title, ticker or tags
+    limit=50,
+))
+# -> list[KalshiSeries]; current "KX…" series first, legacy tickers last
+# s.ticker ("KXRECSSNBER"), s.title, s.category, s.frequency, s.tags
+# Categories: Economics, Financials, Commodities, Crypto, Politics, Elections,
+#             Companies, World, Climate and Weather, Science and Technology, …
 
-# 单个市场详情
-market = k.get_market("KXFED-27APR-T4.25")
+# Step 2 — list that series' open markets
+markets = kalshi.list_markets(KalshiMarketQuery(series_ticker="KXFED", limit=20))
+# -> list[KalshiMarket]
+# m.ticker, m.event_ticker, m.title, m.status
+# m.yes_bid, m.yes_ask, m.no_bid, m.no_ask, m.last_price   (0-1 probabilities)
+# m.yes_probability   midpoint of a two-sided book, else last trade, else None
+# m.volume, m.volume_24h, m.open_interest                  (contracts)
+# m.floor_strike, m.strike_type, m.close_time
 
-# 事件（包含多个阶梯式市场）
-event = k.get_event("KXFED-27APR")
-# event.markets -> 该事件下所有市场
+# Other filters: event_ticker="KXFED-27APR", tickers=("…", "…"), status="open"
 
-# Orderbook
-book = k.get_order_book("KXFED-27APR-T4.25", depth=10)
-# book.best_yes_ask, book.best_no_ask
+market = kalshi.get_market(markets[0].ticker)
+event = kalshi.get_event(markets[0].event_ticker)
+# event.title, event.category, event.markets, event.most_active_market()
+
+book = kalshi.get_order_book(markets[0].ticker, depth=10)
+# book.best_yes_bid, book.best_yes_ask, book.yes_spread, book.midpoint
 ```
+
+**Common series:** `KXFED` (Fed funds rate after each meeting) · `KXRECSSNBER`
+(NBER recession) · `KXCPIYOY`, `KXCPI` (inflation) · `KXGDP` (real GDP) ·
+`KXU3` (unemployment) · `KXINX` (S&P 500 daily) · `KXINXY` (S&P 500 year-end) ·
+`KXNASDAQ100` · `KXWTI` (crude oil) · `KXBTC`, `KXBTCD`, `KXETH` ·
+`KXPRESPERSON`, `KXPRESPARTY` (presidential election).
+
+An unknown or retired `series_ticker` returns an empty list, not an error. A
+market with no resting orders reports bid 0 / ask 1; `yes_probability` treats
+that as "no price" rather than 50%.
 
 ## YahooPriceProvider
 
-全球价格历史。股票、ETF、外汇、商品、指数。**需要 `pip install yfinance`。**
+Global OHLCV history: stocks, ETFs, FX, futures, indices. **Needs `yfinance`.**
 
 ```python
 yahoo = YahooPriceProvider()
 
-hist = yahoo.get_history(PriceHistoryQuery(
-    symbol="GC=F",       # 见 symbols.md
-    interval="m",        # d=日线 w=周线 m=月线
-    limit=12,            # 最近 N 根 bar
+history = yahoo.get_history(PriceHistoryQuery(
+    symbol="GC=F",       # see symbols.md
+    interval="d",        # "d" daily (default), "w" weekly, "m" monthly
+    limit=30,            # most recent N bars
+    # start_date="2026-01-01", end_date="2026-06-30"   # optional, YYYY-MM-DD
 ))
-# 返回 PriceHistory
-# hist.bars -> list[PriceBar]
-# bar.date, bar.open, bar.high, bar.low, bar.close, bar.volume
-# hist.latest -> 最新 bar
-# hist.earliest -> 最早 bar
+# -> PriceHistory
+# history.bars -> tuple[PriceBar, ...] oldest first
+# bar.date (YYYY-MM-DD), bar.open, bar.high, bar.low, bar.close, bar.volume
+# history.latest, history.earliest
 ```
 
-**符号命名规则（Yahoo Finance）：**
-- 美股/ETF: `SPY`, `LMT`, `CCJ`, `ITA`
-- 外汇: `EURUSD=X`, `USDJPY=X`, `USDCHF=X`
-- 商品期货: `HG=F`, `NG=F`, `ZW=F`, `CL=F`, `BZ=F`
-- 贵金属: `GC=F`（黄金）, `SI=F`（白银）
-- 欧洲股票: `RHM.DE`, `BA.L`
+**Symbol conventions (Yahoo Finance):**
+- US stocks / ETFs: `SPY`, `NVDA`, `LMT`, `HYG`
+- Futures: `GC=F` (gold), `SI=F`, `CL=F`, `BZ=F`, `NG=F`, `HG=F`, `ZW=F`, `TTF=F`
+- FX: `EURUSD=X`, `USDJPY=X`, `USDCNY=X`; dollar index `DX-Y.NYB`
+- Indices: `^VIX`, `^MOVE`, `^GSPC`, `^TNX` (10Y yield)
+- Non-US listings: `RHM.DE`, `BA.L`, `600519.SS`, `000977.SZ`
+- Crypto: `BTC-USD`, `ETH-USD`
 
-## DeribitProvider
-
-加密衍生品。期货 term structure、期权链、orderbook。
-
-```python
-d = DeribitProvider()
-
-# 期货 term structure（contango/backwardation = 市场情绪）
-ts = d.get_futures_term_structure(DeribitFuturesCurveQuery(currency="BTC"))
-# ts.points -> list[DeribitFutureTermPoint]
-# point.instrument_name, point.mark_price, point.basis_vs_perpetual, point.annualized_basis_vs_perpetual
-# ts.perpetual() -> 永续合约数据
-
-# 期权链（隐含波动率 = 市场预期波动范围）
-chain = d.get_option_chain(DeribitOptionChainQuery(
-    currency="BTC",
-    expiration_label="27MAR26",  # 可选，不填取最近到期
-))
-# chain.strikes, chain.underlying_price, chain.atm_strike()
-
-# Orderbook
-book = d.get_order_book("BTC-PERPETUAL", depth=5)
-# book.best_bid, book.best_ask, book.spread, book.mark_price, book.index_price
-```
-
-## USTreasuryProvider
-
-美国国债收益率曲线 + 财政部汇率数据。
-
-```python
-t = USTreasuryProvider()
-
-# 收益率曲线
-snapshots = t.list_yield_curve(YieldCurveQuery(
-    year=2026,
-    curve_kind="nominal",   # nominal | real | bill | long_term
-))
-# 返回 list[YieldCurveSnapshot]，按日期排列
-# snap.date, snap.points -> list[YieldPoint]
-# point.tenor ("1M", "3M", "2Y", "10Y", "30Y"), point.value (百分比)
-
-# 快捷方法
-snap = t.latest_yield_curve(YieldCurveQuery(year=2026, curve_kind="nominal"))
-y10 = snap.yield_for("10Y")  # -> float | None
-spread = snap.spread("10Y", "2Y")  # -> float | None (百分比差)
-
-# 盈亏平衡通胀 = nominal - real
-nominal = t.latest_yield_curve(YieldCurveQuery(year=2026, curve_kind="nominal"))
-real = t.latest_yield_curve(YieldCurveQuery(year=2026, curve_kind="real"))
-breakeven_10y = nominal.yield_for("10Y") - real.yield_for("10Y")
-
-# 汇率
-rates = t.list_exchange_rates(ExchangeRateQuery(country=("China", "Japan")))
-# 返回 list[ExchangeRateRecord]
-# record.country, record.currency, record.exchange_rate
-```
-
-## WebSearchProvider
-
-网页搜索 + 页面抓取。DuckDuckGo 搜索，零 API key。
-
-```python
-web = WebSearchProvider()
-
-# 搜索（返回摘要列表）
-result = web.search("VIX index current level")
-# 返回 WebSearchResult
-# result.snippets -> tuple[WebSearchSnippet, ...]
-# snippet.title, snippet.url, snippet.snippet
-# result.text() -> 渲染为可读文本块
-
-# 也可传 WebSearchQuery 控制结果数
-from digital_oracle import WebSearchQuery
-result = web.search(WebSearchQuery(query="US high yield OAS spread", max_results=3))
-
-# 抓取页面正文
-page = web.fetch_page("https://example.com/article")
-# 返回 WebPageContent
-# page.title, page.text, page.truncated
-# 默认截断 8000 字符，可通过 WebPageQuery(url=..., max_chars=16000) 调整
-```
-
-## CftcCotProvider
-
-CFTC 持仓报告。机构期货仓位（smart money 方向）。
-
-```python
-cftc = CftcCotProvider()
-
-# 拉取最近 COT 报告
-reports = cftc.list_reports(CftcCotQuery(commodity_name="GOLD", limit=4))
-# 返回 list[CftcCotReport]
-# report.report_date, report.commodity, report.market_name
-# report.mm_long, report.mm_short, report.mm_spread  (Managed Money)
-# report.prod_long, report.prod_short                 (Producer/Merchant)
-# report.swap_long, report.swap_short, report.swap_spread (Swap Dealer)
-# report.open_interest
-# report.mm_net  -> mm_long - mm_short (净投机仓位)
-# report.prod_net -> prod_long - prod_short (净商业仓位)
-
-# 不传 commodity_name 则返回所有商品的最新报告
-reports = cftc.list_reports(CftcCotQuery(limit=20))
-```
-
-**常用 commodity_name：** `"GOLD"`, `"CRUDE OIL"`, `"NATURAL GAS"`, `"COPPER"`, `"S&P 500"`, `"WHEAT"`, `"CORN"`, `"SOYBEANS"`, `"EURO FX"`, `"JAPANESE YEN"`
-
-## CoinGeckoProvider
-
-加密货币现货数据。价格、市值、BTC dominance。
-
-```python
-cg = CoinGeckoProvider()
-
-# 获取价格
-prices = cg.get_prices(CoinGeckoPriceQuery(
-    coin_ids=("bitcoin", "ethereum", "solana"),
-    include_market_cap=True,
-    include_24h_vol=True,
-))
-# 返回 list[CoinGeckoPrice]
-# price.coin_id, price.price_usd, price.market_cap_usd
-# price.volume_24h_usd, price.price_change_24h_pct
-
-# 全球市场概览
-g = cg.get_global()
-# g.total_market_cap_usd, g.btc_dominance_pct, g.eth_dominance_pct
-# g.market_cap_change_24h_pct, g.active_cryptocurrencies
-
-# 市值排名列表
-markets = cg.list_markets(CoinGeckoMarketQuery(per_page=10, page=1))
-# 返回 list[CoinGeckoMarket]
-# m.coin_id, m.symbol, m.name, m.current_price, m.market_cap
-# m.market_cap_rank, m.total_volume, m.ath, m.atl
-```
-
-## EdgarProvider
-
-SEC EDGAR 公告检索 + 内部人交易（Form 4）。
-
-```python
-edgar = EdgarProvider()
-
-# 内部人交易（Form 4 减持/增持）
-summary = edgar.get_insider_transactions(EdgarInsiderQuery(ticker="NVDA", limit=20))
-# 返回 EdgarInsiderSummary
-# summary.ticker, summary.company_name, summary.cik
-# summary.total_form4_count
-# summary.recent_form4s -> tuple[EdgarFiling, ...]
-# filing.filing_date, filing.report_date, filing.accession_number
-
-# 全文检索 SEC 公告
-hits = edgar.search_filings(EdgarSearchQuery(
-    query="artificial intelligence risk",
-    forms="10-K",            # 可选：限定表格类型
-    date_start="2025-01-01", # 可选
-    date_end="2026-03-01",   # 可选
-    limit=10,
-))
-# 返回 list[EdgarSearchHit]
-# hit.entity_name, hit.file_date, hit.form_type, hit.description
-```
-
-## BisProvider
-
-国际清算银行。央行政策利率 + 信贷/GDP 缺口。
-
-```python
-bis = BisProvider()
-
-# 央行政策利率
-rates = bis.get_policy_rates(BisRateQuery(
-    countries=("US", "CN", "JP", "GB", "EU"),
-    start_year=2020,
-))
-# 返回 list[BisPolicyRate]
-# rate.country ("US"), rate.period ("2026-01"), rate.rate (5.5)
-
-# 信贷/GDP 缺口（信用泡沫指标）
-gaps = bis.get_credit_to_gdp(BisCreditGapQuery(
-    countries=("US", "CN"),
-    start_year=2015,
-))
-# 返回 list[BisCreditGap]
-# gap.country, gap.period ("2025-Q3"), gap.gap_pct
-# gap_pct > 10 = 信用过热警告（BIS 阈值）
-```
-
-**国家代码：** `"US"`, `"CN"`, `"JP"`, `"GB"`, `"EU"`, `"DE"`, `"KR"`, `"BR"`, `"IN"`, `"AU"`
-
-## WorldBankProvider
-
-世界银行。GDP、人口、贸易等发展指标。
-
-```python
-wb = WorldBankProvider()
-
-# 获取指标数据
-result = wb.get_indicator(WorldBankQuery(
-    indicator="NY.GDP.MKTP.CD",  # GDP (current US$)
-    countries=("US", "CN", "JP"),
-    date_range="2015:2025",
-    per_page=500,
-))
-# 返回 WorldBankResult
-# result.indicator_id, result.indicator_name
-# result.points -> tuple[WorldBankDataPoint, ...]
-# point.country_code, point.country_name, point.date, point.value
-# 注意：最新年份 value 可能为 None（数据尚未发布）
-```
-
-**常用指标 ID：**
-- `NY.GDP.MKTP.CD` — GDP (current US$)
-- `NY.GDP.MKTP.KD.ZG` — GDP growth (annual %)
-- `FP.CPI.TOTL.ZG` — Inflation, consumer prices (annual %)
-- `NE.TRD.GNFS.ZS` — Trade (% of GDP)
-- `BN.CAB.XOKA.CD` — Current account balance (BoP, current US$)
-- `SP.POP.TOTL` — Population, total
+FX pairs and indices report zero volume; that is normal. During market hours
+the last bar is the session in progress.
 
 ## YFinanceProvider
 
-US 股票期权链 + Black-Scholes Greeks。**需要 `pip install yfinance`。**
+US equity options chains with Black-Scholes Greeks. **Needs `yfinance`.**
 
 ```python
 yf = YFinanceProvider()
 
-# 列出所有到期日
-exps = yf.get_expirations("SPY")
-# 返回 OptionsExpirations
-# exps.ticker, exps.expirations -> tuple[str, ...]
+expirations = yf.get_expirations("SPY")
+# -> OptionsExpirations: .ticker, .expirations -> tuple["YYYY-MM-DD", ...]
 
-# 获取期权链（自动计算 Greeks）
 chain = yf.get_chain(OptionsChainQuery(
     ticker="SPY",
-    expiration="2026-04-17",  # 不填则取最近到期日
-    risk_free_rate=0.045,     # 无风险利率，默认 4.5%
-    compute_greeks=True,      # 默认 True
+    expiration=expirations.expirations[4],  # omit for the nearest expiry
+    risk_free_rate=0.045,                   # used for Greeks, default 4.5%
+    compute_greeks=True,                    # default
 ))
-# 返回 OptionsChain
+# -> OptionsChain
 # chain.ticker, chain.expiration, chain.underlying_price
-# chain.calls -> tuple[OptionContract, ...]
-# chain.puts  -> tuple[OptionContract, ...]
+# chain.calls / chain.puts -> tuple[OptionContract, ...]
+#   c.strike, c.bid, c.ask, c.mid, c.last_price, c.volume, c.open_interest
+#   c.implied_volatility, c.in_the_money
+#   c.greeks -> OptionGreeks(delta, gamma, theta, vega) | None
 
-# OptionContract 字段：
-# c.contract_symbol, c.option_type ("call"/"put"), c.expiration
-# c.strike, c.last_price, c.bid, c.ask, c.mid
-# c.volume, c.open_interest, c.implied_volatility, c.in_the_money
-# c.greeks -> OptionGreeks | None
-#   greeks.delta  (call: 0~1, put: -1~0; |delta| ≈ P(ITM))
-#   greeks.gamma  (delta 对标的价格的敏感度)
-#   greeks.theta  (每日时间衰减)
-#   greeks.vega   (IV 每变 1% 的价格变化)
+chain.atm_strike              # strike nearest the underlying
+chain.atm_call, chain.atm_put
+chain.atm_iv                  # average of ATM call/put IV (0.22 = 22%)
+chain.implied_move()          # ATM straddle / underlying price
+chain.put_call_volume_ratio
+chain.put_call_oi_ratio
+chain.total_volume, chain.total_open_interest
+chain.max_pain()              # strike that minimises total option payout
 
-# 便捷属性
-chain.atm_strike                # ATM 行权价
-chain.atm_call                  # ATM call 合约
-chain.atm_put                   # ATM put 合约
-chain.atm_iv                    # ATM 隐含波动率
-chain.implied_move()            # 市场隐含波动幅度（ATM straddle / 标的价）
-chain.put_call_volume_ratio     # 看跌/看涨成交量比
-chain.put_call_oi_ratio         # 看跌/看涨持仓量比
-chain.total_volume              # 总成交量
-chain.total_open_interest       # 总持仓量
-chain.max_pain()                # 最大痛点行权价
-
-# 独立使用 Black-Scholes Greeks
+# Greeks on their own (pure stdlib)
 from digital_oracle import black_scholes_greeks
 g = black_scholes_greeks(S=150, K=145, T=0.1, r=0.045, sigma=0.25, option_type="call")
-# g.delta, g.gamma, g.theta, g.vega
 ```
 
-**分析技巧：**
-- `|put delta|` ≈ 该 strike 到期时 ITM 的概率（粗略但实用）
-- `put_call_volume_ratio > 1.5` = 看空情绪；极端值 `> 3` 作为逆向指标反而看多
-- `implied_move()` = 市场对到期前涨跌幅的共识预期
-- `atm_iv` vs 历史实际波动率 → IV 溢价/折价判断（期权"贵不贵"）
-- `max_pain` = 到期时价格常向此收敛（做市商利益最大化）
-- IV skew：比较同 delta 的 OTM put IV vs OTM call IV → 市场对下跌的恐惧程度
+**Reading it:**
+- `|put delta|` ≈ rough probability that strike finishes in the money.
+- `put_call_volume_ratio > 1.5` is bearish; extremes above 3 often mark a bottom.
+- `implied_move()` is the consensus range into expiry.
+- `atm_iv` vs realised volatility from `YahooPriceProvider` tells you whether options are rich.
+- The nearest expiry is often today: no time value and `greeks` is `None`. Pick one 2–6 weeks out.
+- Outside market hours bid/ask can be 0 and IV unreliable.
+
+## DeribitProvider
+
+Crypto derivatives: futures term structure, option chains, order books.
+
+```python
+deribit = DeribitProvider()
+
+# Futures term structure (contango / backwardation = risk appetite)
+curve = deribit.get_futures_term_structure(DeribitFuturesCurveQuery(currency="BTC"))
+# curve.points -> tuple[DeribitFutureTermPoint, ...], perpetual first
+# p.instrument_name, p.expiration_label, p.mark_price, p.open_interest
+# p.basis_vs_perpetual (fraction), p.annualized_basis_vs_perpetual (fraction)
+# curve.perpetual()
+
+# Option chain for one expiry
+chain = deribit.get_option_chain(DeribitOptionChainQuery(
+    currency="BTC",
+    # expiration_label="25DEC26",   # optional; default is the nearest expiry
+))
+# -> DeribitOptionChain | None
+# chain.expiration_label, chain.underlying_price
+# chain.strikes -> tuple[DeribitOptionStrike(strike, call, put), ...]
+# quote.mark_iv (percent, e.g. 85.2), quote.mark_price, quote.open_interest
+# chain.atm_strike() -> strike nearest the underlying   (a method)
+
+# Instruments and order book
+instruments = deribit.list_instruments()            # default: BTC futures
+book = deribit.get_order_book("BTC-PERPETUAL", depth=5)
+# book.best_bid, book.best_ask, book.spread, book.mark_price, book.index_price
+```
+
+`currency` is `"BTC"` or `"ETH"`. Expiry labels look like `25DEC26`; read valid
+ones from `curve.points[i].expiration_label`.
+
+## USTreasuryProvider
+
+US Treasury yield curves and Treasury reporting exchange rates.
+
+```python
+treasury = USTreasuryProvider()
+
+# Latest curve. If the current year has no rows yet (early January) it falls
+# back to the previous year automatically.
+curve = treasury.latest_yield_curve()                              # nominal
+real = treasury.latest_yield_curve(YieldCurveQuery(curve_kind="real"))
+# -> YieldCurveSnapshot | None
+# curve.date ("MM/DD/YYYY"), curve.points -> tuple[YieldPoint(tenor, value), ...]
+# tenors: 1M 1.5M 2M 3M 4M 6M 1Y 2Y 3Y 5Y 7Y 10Y 20Y 30Y; value in percent
+
+curve.yield_for("10Y")         # -> float | None
+curve.spread("10Y", "2Y")      # percentage points; negative = inverted
+breakeven_10y = curve.yield_for("10Y") - real.yield_for("10Y")
+
+# A whole year, newest first. curve_kind: nominal | real | bill | long_term
+snapshots = treasury.list_yield_curve(YieldCurveQuery(year=2025, curve_kind="nominal"))
+
+# Quarterly Treasury reporting rates of exchange (not a live FX feed)
+rates = treasury.list_exchange_rates(ExchangeRateQuery(countries=("China", "Japan"), limit=10))
+# r.record_date, r.country, r.currency, r.exchange_rate
+```
+
+The real curve only has 5Y, 7Y, 10Y, 20Y and 30Y. The curve is published once
+per business day after the close.
+
+## CftcCotProvider
+
+CFTC Commitments of Traders (disaggregated): who holds the futures.
+
+```python
+cftc = CftcCotProvider()
+
+reports = cftc.list_reports(CftcCotQuery(commodity_name="GOLD", limit=4))
+# -> list[CftcCotReport], newest first, one per report date
+# r.report_date, r.market_name, r.commodity, r.open_interest
+# r.mm_long, r.mm_short, r.mm_spread          Managed Money (speculators)
+# r.prod_long, r.prod_short                   Producer / Merchant (commercials)
+# r.swap_long, r.swap_short, r.swap_spread    Swap Dealers
+# r.other_long, r.other_short, r.other_spread
+# r.mm_net   = mm_long - mm_short
+# r.prod_net = prod_long - prod_short
+```
+
+`commodity_name` is an uppercase substring match: `"GOLD"`, `"SILVER"`,
+`"CRUDE OIL"`, `"NATURAL GAS"`, `"COPPER"`, `"WHEAT"`, `"CORN"`, `"SOYBEANS"`.
+
+With `primary_only=True` (default) you get one report per date — the contract
+with the highest open interest among all contracts of that commodity — for the
+latest `limit` dates. An exact commodity match wins over a longer one
+(`"NATURAL GAS"` will not return a `NATURAL GAS LIQUIDS` contract).
+`primary_only=False` returns raw rows, one per contract.
+
+Data is as of Tuesday, published Friday; a call takes around five seconds. This
+dataset covers **physical commodities**. Financial futures (S&P 500, VIX,
+Treasuries, currencies) live in a different CFTC report and return an empty list.
+
+## CoinGeckoProvider
+
+Crypto spot: prices, market cap, dominance.
+
+```python
+coingecko = CoinGeckoProvider()
+
+prices = coingecko.get_prices(CoinGeckoPriceQuery(coin_ids=("bitcoin", "ethereum", "solana")))
+# -> list[CoinGeckoPrice]
+# p.coin_id, p.price_usd, p.market_cap_usd, p.volume_24h_usd, p.price_change_24h_pct
+
+g = coingecko.get_global()
+# g.total_market_cap_usd, g.total_volume_24h_usd, g.btc_dominance_pct,
+# g.eth_dominance_pct, g.market_cap_change_24h_pct, g.active_cryptocurrencies
+
+markets = coingecko.list_markets(CoinGeckoMarketQuery(per_page=10, page=1))
+# m.coin_id, m.symbol, m.name, m.current_price, m.market_cap, m.market_cap_rank,
+# m.total_volume, m.price_change_24h_pct, m.high_24h, m.low_24h, m.ath, m.atl
+```
+
+`coin_ids` are CoinGecko ids (`"bitcoin"`), not tickers. The free tier allows
+roughly 10–30 requests a minute; HTTP 429 is retried with backoff, but don't
+pack many CoinGecko calls into one `gather()`.
+
+## EdgarProvider
+
+SEC EDGAR: insider (Form 4) filing cadence and full-text filing search.
+
+```python
+edgar = EdgarProvider()                      # or EdgarProvider(user_email="you@example.com")
+
+summary = edgar.get_insider_transactions(EdgarInsiderQuery(ticker="NVDA", limit=20))
+# -> EdgarInsiderSummary
+# summary.ticker, summary.company_name, summary.cik
+# summary.total_form4_count        Form 4s among the company's recent filings
+# summary.recent_form4s -> tuple[EdgarFiling, ...] newest first
+# f.filing_date, f.report_date, f.accession_number, f.primary_document
+
+hits = edgar.search_filings(EdgarSearchQuery(
+    query="artificial intelligence risk",
+    forms="10-K",              # optional form filter
+    date_start="2026-01-01",   # optional
+    date_end="2026-12-31",     # optional
+    limit=10,
+))
+# -> list[EdgarSearchHit]
+# h.entity_name, h.form_type, h.file_date, h.period_ending,
+# h.file_number, h.accession_number, h.description
+```
+
+SEC requires a contact in the User-Agent. A project default is used unless you
+pass `user_email=` or set `EDGAR_USER_EMAIL`. Form 4 results are filing
+metadata, not parsed transactions: a cluster of filings tells you insiders are
+trading, not in which direction. Share classes may be written `BRK.B` or `BRK-B`.
+
+## BisProvider
+
+Bank for International Settlements: policy rates and credit-to-GDP gaps.
+
+```python
+bis = BisProvider()
+
+rates = bis.get_policy_rates(BisRateQuery(countries=("US", "CN", "JP", "GB"), start_year=2022))
+# -> list[BisPolicyRate], monthly
+# r.country ("US"), r.period ("2026-11"), r.rate (percent)
+
+gaps = bis.get_credit_to_gdp(BisCreditGapQuery(countries=("US", "CN"), start_year=2015))
+# -> list[BisCreditGap], quarterly
+# g.country, g.period ("2026-Q2"), g.gap_pct
+```
+
+`get_credit_to_gdp` returns the **gap** — deviation of credit-to-GDP from its
+long-run trend, in percentage points (US ≈ −9). Above +10 is the classic BIS
+credit-bubble warning. For the raw ratio (US ≈ 142%) pass
+`series=CREDIT_GAP_SERIES["ratio"]` from `digital_oracle.providers.bis`.
+Country codes are ISO-2 (`"US"`, `"CN"`, `"JP"`, `"GB"`, `"KR"`, `"BR"`,
+`"IN"`, `"AU"`). The euro area is `"XM"`; `"EU"` is accepted as an alias. Euro
+members (`"DE"`, `"FR"`, `"IT"`) have no policy rate of their own and raise
+`ProviderError` when requested alone. Updated monthly / quarterly — a
+long-horizon signal.
+
+## WorldBankProvider
+
+World Bank indicators: GDP, inflation, trade, population.
+
+```python
+wb = WorldBankProvider()
+
+result = wb.get_indicator(WorldBankQuery(
+    indicator="NY.GDP.MKTP.KD.ZG",   # GDP growth (annual %)
+    countries=("US", "CN", "JP"),
+    # date_range="2015:2025"         # default: the trailing ~decade through this year
+))
+# -> WorldBankResult
+# result.indicator_id, result.indicator_name
+# result.points -> tuple[WorldBankDataPoint, ...] newest first per country
+# p.country_code, p.country_name, p.date ("2025"), p.value (float | None)
+```
+
+**Common indicators:** `NY.GDP.MKTP.CD` GDP (current USD) · `NY.GDP.MKTP.KD.ZG`
+GDP growth · `FP.CPI.TOTL.ZG` CPI inflation · `NE.TRD.GNFS.ZS` trade (% of GDP)
+· `BN.CAB.XOKA.CD` current account · `SP.POP.TOTL` population.
+
+Annual data that lags one to two years; the newest year is often `None`. An
+unknown indicator or country raises `ProviderError`.
 
 ## FearGreedProvider
 
-CNN Fear & Greed Index。7 个价格信号的加权合成，不是观点聚合。
+CNN Fear & Greed Index — a composite of seven market price signals, not a survey.
 
 ```python
-fg = FearGreedProvider()
-
-snap = fg.get_index()
-# 返回 FearGreedSnapshot
-# snap.score          # 0-100 (0=Extreme Fear, 100=Extreme Greed)
-# snap.rating         # "Extreme Fear", "Fear", "Neutral", "Greed", "Extreme Greed"
-# snap.timestamp      # ISO timestamp
-# snap.previous_close # 前一交易日收盘值
-# snap.one_week_ago   # 一周前
-# snap.one_month_ago  # 一个月前
-# snap.one_year_ago   # 一年前
+snapshot = FearGreedProvider().get_index()
+# -> FearGreedSnapshot
+# snapshot.score            0-100 (below 25 extreme fear, above 75 extreme greed)
+# snapshot.rating           CNN's label, lowercase as served: "extreme fear", "fear",
+#                           "neutral", "greed", "extreme greed" — compare case-insensitively
+# snapshot.timestamp        ISO-8601
+# snapshot.previous_close, snapshot.one_week_ago, snapshot.one_month_ago, snapshot.one_year_ago
 ```
 
-**7 个组成信号：** 股票价格动量（S&P 500 vs 125日均线）、股票价格强度（52周新高/新低）、股票价格波幅（VIX）、Put/Call期权比率、垃圾债需求（高收益vs投资级利差）、市场波动率（VIX偏离度）、避险需求（股票vs债券收益率差）
+Components: S&P 500 momentum vs its 125-day average, 52-week highs vs lows,
+market breadth, put/call ratio, junk-bond demand, VIX, and safe-haven demand
+(stocks vs bonds).
 
 ## EastmoneyProvider
 
-A 股行情、K 线、资金流与板块轮动。免费无 key，纯标准库。传裸 6 位代码即可，
-`to_secid()` 自动判交易所（`6xxxxx`/`5xxxxx`/`9xxxxx` 走上海，其余走深圳）。
+China A-share quotes, OHLCV, order-size fund flow and sector rotation. Keyless,
+stdlib only. Pass a bare 6-digit code; the exchange is resolved for you
+(`.SH` / `.SS` / `.SZ` / `.BJ` suffixes are accepted too).
 
 ```python
 em = EastmoneyProvider()
 
-q = em.get_quote(EastmoneyQuoteQuery(symbol="002156"))
-# 返回 EastmoneyQuote
-# q.symbol, q.name              # "002156", "通富微电"
-# q.last, q.prev_close          # 最新价、昨收
-# q.open, q.high, q.low
-# q.change, q.change_pct        # 涨跌额、涨跌幅(%)
-# q.volume_lots                 # 成交量(手)
-# q.turnover_cny                # 成交额(元)
-# q.turnover_rate_pct           # 换手率(%)
-# q.pe_ttm, q.pb
-# q.market_cap_cny, q.float_market_cap_cny
+quote = em.get_quote(EastmoneyQuoteQuery(symbol="600519"))
+# -> EastmoneyQuote
+# quote.symbol, quote.name
+# quote.last, quote.prev_close, quote.open, quote.high, quote.low
+# quote.change, quote.change_pct (percent)
+# quote.volume_lots (1 lot = 100 shares), quote.turnover_cny, quote.turnover_rate_pct
+# quote.pe_ttm, quote.pb, quote.market_cap_cny, quote.float_market_cap_cny
 
-k = em.get_history(EastmoneyKlineQuery(symbol="002156", period="daily", adjust="forward", limit=120))
-# 返回 EastmoneyKline；period: daily|weekly|monthly，adjust: none|forward|backward
-# k.bars[i].date/open/close/high/low/volume_lots/turnover_cny
-# 主源是腾讯（见下方注意事项），走腾讯时 turnover_cny 为 None、name 为空
+kline = em.get_history(EastmoneyKlineQuery(symbol="600519", period="daily", adjust="forward", limit=120))
+# -> EastmoneyKline; period: daily | weekly | monthly; adjust: none | forward | backward
+# bar.date, bar.open, bar.close, bar.high, bar.low, bar.volume_lots, bar.turnover_cny
 
-f = em.get_fund_flow(EastmoneyFundFlowQuery(symbol="002156", limit=20))
-# 返回 EastmoneyFundFlow，按日拆单量级的净流入（人民币，正=净买入）
-# d.main_net          # 主力 = 超大单 + 大单，即机构
-# d.extra_large_net   # 超大单
-# d.large_net         # 大单
-# d.medium_net        # 中单（散户）
-# d.small_net         # 小单（散户）
-# d.main_net_pct      # 主力净占比(%)
+flow = em.get_fund_flow(EastmoneyFundFlowQuery(symbol="600519", limit=20))
+# -> EastmoneyFundFlow; one entry per trading day, net inflow in CNY (positive = buying)
+# d.date
+# d.main_net          institutional = extra_large + large
+# d.extra_large_net, d.large_net
+# d.medium_net, d.small_net     retail
+# d.main_net_pct      institutional net as % of turnover
 
-s = em.list_sector_fund_flow(EastmoneySectorFlowQuery(kind="industry", limit=20))
-# 返回 list[EastmoneySectorFlow]，按主力净流入降序；kind: industry|concept
-# x.code, x.name       # "BK1036", "半导体"
-# x.change_pct         # 板块涨跌幅(%)
-# x.main_net_cny       # 主力净流入(元)
-# x.main_net_pct       # 主力净占比(%)
+sectors = em.list_sector_fund_flow(EastmoneySectorFlowQuery(kind="industry", limit=20))
+# -> list[EastmoneySectorFlow], ranked by institutional net inflow; kind: industry | concept
+# s.code ("BK1036"), s.name, s.change_pct, s.main_net_cny, s.main_net_pct
 ```
 
-**为什么这个 provider 不可替代：** 价格谁都能取，但「谁在买」只有拆单量级的资金流能看见。
-机构在吸筹而散户在跑，与反过来，是完全不同的两个盘面，而 K 线上这两者长得一样。
+**Why it matters.** Anyone can read a price; only order-size fund flow shows
+*who* is buying. Institutions accumulating while retail sells is a different
+tape from the reverse, and the two look identical on a price chart.
 
-**注意：**
+**Sources and limits**
 
-- 资金流数据**收盘后**才更新，盘中提问拿到的是昨天的数据。
-- 没有任何预测市场给 A 股个股定价——要概率只能从持仓与波动率推，查不到现成的。
-- 东财按来源 IP 限流，机房出口连发几十次就会开始 502 / 断连。行情、资金流、板块
-  三类会自动回退到延时主机 `push2delay`（行情延迟约 15 分钟）。
-- **限流的成本主要来自重复请求，不是请求总量。** provider 内置两层削减：
-  - **TTL 缓存**（进程内，按 worker 各一份）：行情 60s、板块 300s、资金流与 K 线
-    各 1800s。板块表是最大的一笔——每次 A 股提问都要，而它对所有人是同一份数据。
-  - **主机熔断**：某台主机失败后停用 300s。限流中的主机会**立刻**回 502，看着很
-    便宜，但每次调用都去打它正是限流续命的原因。
-  实测（在被限流的机器上）：55 次逻辑调用只产生 16 次上游请求，40 次调用的耗时
-  从 17.1s 降到 2.5s。TTL 与熔断时长可用 `EASTMONEY_QUOTE_TTL`、
-  `EASTMONEY_SECTOR_TTL`、`EASTMONEY_FUND_FLOW_TTL`、`EASTMONEY_KLINE_TTL`、
-  `EASTMONEY_HOST_COOLDOWN` 覆盖。
-- **代理轮换**：设 `EASTMONEY_PROXIES`（逗号分隔，如
-  `http://user:pass@host:8080,http://host2:8080`）即可把出口分散到多个地址，
-  失败的代理冷却 120s，直连始终作为最后兜底。**默认为空**——公开免费代理既不可靠，
-  又会让查询流量经过陌生主机，需要自备可信代理源才建议开启。
-- **`get_history` 的主源是腾讯，不是东财。** `push2his` 是东财限流最狠的一台，
-  而延时主机对 K 线路径返回 200 但 `klines` 为空数组——对这一个调用东财是弱源。
-  腾讯 `web.ifzq.gtimg.cn` 没有这个限制，字段顺序一致（少一个成交额，所以走腾讯时
-  `turnover_cny` 为 `None`）。东财仍作为兜底，两边都失败才抛错并列出试过的源。
+- `get_quote` and `get_history` ask **Tencent first** and fall back to Eastmoney.
+  Eastmoney throttles its quote hosts by source address and is unreachable from
+  some networks; Tencent serves the same fields without a limit. Bars that came
+  from Tencent have `turnover_cny = None` and an empty `name`.
+- Fund flow and sector rotation exist only on Eastmoney. They fall back to its
+  delay host (`push2delay`, ~15 minutes behind) when the realtime host throttles.
+- Fund flow publishes **after the close** — an intraday question gets yesterday's tape.
+- No prediction market prices mainland single names. A probability has to be
+  reasoned from positioning and volatility.
+- Responses are cached in-process: quotes 60 s, sectors 300 s, fund flow and
+  klines 1800 s. A failing host is parked for 300 s. Override with
+  `EASTMONEY_QUOTE_TTL`, `EASTMONEY_SECTOR_TTL`, `EASTMONEY_FUND_FLOW_TTL`,
+  `EASTMONEY_KLINE_TTL`, `EASTMONEY_HOST_COOLDOWN` (seconds).
+- Optional egress rotation: set `EASTMONEY_PROXIES` (or `DIGITAL_ORACLE_PROXIES`)
+  to a comma-separated list of proxy URLs you trust. Empty by default — public
+  proxy lists are unreliable and would route queries through unknown hosts.
 
-## CMEFedWatchProvider
+## WebSearchProvider
 
-> ⚠️ **当前不可用。** CME 的反爬对所有测试过的 User-Agent 一律返回 403，住宅和机房出口都试过。
-> 利率路径请改用 Kalshi 的 `KXFED` 系列。
-
-CME FedWatch 利率期货隐含概率。从 30 天联邦基金利率期货价格推算。
+DuckDuckGo search and page-text extraction, for trading data that has no
+structured source (sovereign CDS, freight rates, credit spreads).
 
 ```python
-fw = CMEFedWatchProvider()
+web = WebSearchProvider()
 
-meetings = fw.get_probabilities()
-# 返回 list[FedMeetingProbability]
-# m.meeting_date          # e.g. "2026-05-07"
-# m.current_target_low    # e.g. 4.25
-# m.current_target_high   # e.g. 4.50
-# m.probabilities         # tuple[FedRateProb, ...]
-#   p.target_low, p.target_high  # e.g. 4.00, 4.25
-#   p.probability                # 0.0 to 1.0
+result = web.search("US high yield bond spread OAS")
+# -> WebSearchResult
+# result.snippets -> tuple[WebSearchSnippet(title, url, snippet), ...]
+# result.text()   -> readable block for the model
+
+result = web.search(WebSearchQuery(query="Baltic Dry Index current", max_results=3))
+
+page = web.fetch_page("https://example.com/article")
+# -> WebPageContent: page.title, page.text, page.truncated
+page = web.fetch_page(WebPageQuery(url="https://example.com/article", max_chars=16000))
 ```
 
-**注意：** CME endpoint 可能偶尔不可用。如果失败，可用 Kalshi `KXFED` 系列作为备选获取利率概率。
+Searches are serialised with a 2-second spacing and retried on CAPTCHA pages, so
+many searches in one `gather()` take a few seconds each. Paywalled or
+bot-protected pages raise `ProviderError`. Prefer a structured provider whenever
+one exists: VIX, MOVE, the dollar index and TTF gas are all on `YahooPriceProvider`.
+
+## gather
+
+Run independent calls concurrently and keep partial results.
+
+```python
+result = gather({
+    "curve": lambda: treasury.latest_yield_curve(),
+    "gold": lambda: yahoo.get_history(PriceHistoryQuery(symbol="GC=F", limit=30)),
+}, timeout_seconds=60)
+
+result.get("curve")          # value, or re-raises that task's error
+result.get_or("gold", None)  # value, or the default if the task failed
+result.errors                # {label: exception}
+result.ok                    # True when nothing failed
+```
+
+`timeout_seconds` bounds the whole batch: `gather` returns at the deadline and
+reports unfinished tasks as `TimeoutError`. `fail_fast=True` raises
+`GatherError` on the first failure. `max_workers` defaults to one thread per task.
+
+## Errors
+
+| Exception | Meaning |
+|-----------|---------|
+| `ProviderError` | The source refused, had nothing for that symbol, or every fallback failed |
+| `ProviderParseError` (subclass) | The source answered in a shape the parser does not recognise |
+| `HttpClientError` | Transport failure; `.status` is the HTTP code, or `None` for network errors |
+| `ImportError` | `yfinance` is missing (Yahoo prices / options only) |
+
+The shared HTTP client times out after 20 s and retries network errors and
+HTTP 429 / 502 / 503 / 504 up to three times with backoff.
+
+## Unavailable and legacy
+
+- **`CMEFedWatchProvider`** — CME's bot protection rejects automated clients, so
+  `get_probabilities()` raises `ProviderError`. Use Kalshi `KXFED` for the
+  market-implied rate path.
+- **`StooqProvider`** — kept for backward compatibility. It maps old Stooq-style
+  symbols (`spy.us`, `xauusd`, `cl.c`) onto `YahooPriceProvider`; new code should
+  call `YahooPriceProvider` directly.

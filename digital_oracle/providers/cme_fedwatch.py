@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..http import JsonHttpClient, UrllibJsonClient
+from ..http import HttpClientError, JsonHttpClient, UrllibJsonClient
 from ._coerce import _coerce_float
-from .base import ProviderParseError, SignalProvider
+from .base import ProviderError, ProviderParseError, SignalProvider
 
 _URL = "https://www.cmegroup.com/services/fed-funds-target/fed-funds-target.json"
 
@@ -37,6 +37,16 @@ class FedMeetingProbability:
 
 
 class CMEFedWatchProvider(SignalProvider):
+    """CME FedWatch rate probabilities.
+
+    **Not usable in practice.** CME fronts this endpoint with bot protection
+    that rejects automated clients (HTTP 403/404 from every host tested). The
+    class is kept for API compatibility and for callers who inject their own
+    ``http_client``; for the market-implied rate path use Kalshi instead::
+
+        KalshiProvider().list_markets(KalshiMarketQuery(series_ticker="KXFED"))
+    """
+
     provider_id = "cme_fedwatch"
     display_name = "CME FedWatch (implied from futures)"
     capabilities = ("rate_probabilities",)
@@ -45,7 +55,15 @@ class CMEFedWatchProvider(SignalProvider):
         self.http_client = http_client or UrllibJsonClient()
 
     def get_probabilities(self) -> list[FedMeetingProbability]:
-        data = self.http_client.get_json(_URL)
+        try:
+            data = self.http_client.get_json(_URL)
+        except HttpClientError as exc:
+            status = f"HTTP {exc.status}" if exc.status else "no response"
+            raise ProviderError(
+                f"CME FedWatch is unavailable ({status}): CME blocks automated clients. "
+                "Use Kalshi instead: KalshiProvider().list_markets("
+                'KalshiMarketQuery(series_ticker="KXFED"))'
+            ) from exc
 
         meetings_raw = self._extract_meetings(data)
         if meetings_raw is None:

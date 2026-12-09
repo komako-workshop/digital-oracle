@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from io import StringIO
 from typing import Any, Mapping, Protocol
 
-from digital_oracle.http import JsonHttpClient, TextHttpClient, UrllibJsonClient
+from digital_oracle.http import HttpClientError, JsonHttpClient, TextHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float
 from .base import ProviderParseError, SignalProvider
@@ -157,7 +157,18 @@ class USTreasuryProvider(SignalProvider):
         return self._parse_curve_csv(payload, curve_kind=query.curve_kind)
 
     def latest_yield_curve(self, query: YieldCurveQuery | None = None) -> YieldCurveSnapshot | None:
-        observations = self.list_yield_curve(query)
+        query = query or YieldCurveQuery()
+        is_current_year = query.year >= date.today().year
+        try:
+            observations = self.list_yield_curve(query)
+        except HttpClientError as exc:
+            # Treasury answers 404 for a year that has no published rows yet,
+            # which is every "current year" query in the first days of January.
+            if not (is_current_year and exc.status == 404):
+                raise
+            observations = []
+        if not observations and is_current_year:
+            observations = self.list_yield_curve(replace(query, year=query.year - 1))
         if not observations:
             return None
         # Treasury CSV is newest-first; take the first row as the latest.

@@ -167,5 +167,46 @@ class BisProviderMetadataTests(unittest.TestCase):
         self.assertEqual(meta.capabilities, ("policy_rates", "credit_gaps"))
 
 
+class BisAreaCodeTests(unittest.TestCase):
+    def test_euro_area_aliases_are_translated_and_deduplicated(self) -> None:
+        from digital_oracle.providers.bis import _area_codes
+
+        self.assertEqual(_area_codes(("US", "EU", "ea", " uk ", "XM")), "US+XM+GB")
+
+    def test_request_url_uses_translated_codes(self) -> None:
+        calls: list[str] = []
+
+        class RecordingClient:
+            def get_text(self, url: str, *, params: Mapping[str, object] | None = None) -> str:
+                calls.append(url)
+                return "REF_AREA,TIME_PERIOD,OBS_VALUE\nXM,2026-11,2.5\n"
+
+        rates = BisProvider(http_client=RecordingClient()).get_policy_rates(BisRateQuery(countries=("EU",)))
+        self.assertTrue(calls[0].endswith("/WS_CBPOL/M.XM"))
+        self.assertEqual(rates[0].country, "XM")
+
+    def test_unknown_area_404_is_explained(self) -> None:
+        from digital_oracle.http import HttpClientError
+        from digital_oracle.providers.base import ProviderError
+
+        class NotFoundClient:
+            def get_text(self, url: str, *, params: Mapping[str, object] | None = None) -> str:
+                raise HttpClientError("request failed (HTTP 404)", status=404, url=url)
+
+        with self.assertRaises(ProviderError) as ctx:
+            BisProvider(http_client=NotFoundClient()).get_policy_rates(BisRateQuery(countries=("DE",)))
+        self.assertIn("'XM'", str(ctx.exception))
+
+    def test_other_http_errors_are_not_masked(self) -> None:
+        from digital_oracle.http import HttpClientError
+
+        class DownClient:
+            def get_text(self, url: str, *, params: Mapping[str, object] | None = None) -> str:
+                raise HttpClientError("request failed (HTTP 503)", status=503, url=url)
+
+        with self.assertRaises(HttpClientError):
+            BisProvider(http_client=DownClient()).get_credit_to_gdp()
+
+
 if __name__ == "__main__":
     unittest.main()

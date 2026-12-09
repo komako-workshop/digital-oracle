@@ -99,5 +99,62 @@ class USTreasuryProviderTests(unittest.TestCase):
         )
 
 
+class YearRolloverClient:
+    """The current year has no published rows yet; last year does."""
+
+    def __init__(self, current_year_response: Any, last_year_csv: str) -> None:
+        self.current_year_response = current_year_response
+        self.last_year_csv = last_year_csv
+        self.years: list[str] = []
+
+    def get_text(self, url: str, *, params: Mapping[str, object] | None = None) -> str:
+        from datetime import date
+
+        year = url.rstrip("/").split("/")[-2]
+        self.years.append(year)
+        if year == str(date.today().year):
+            if isinstance(self.current_year_response, Exception):
+                raise self.current_year_response
+            return self.current_year_response
+        return self.last_year_csv
+
+
+class TreasuryYearRolloverTests(unittest.TestCase):
+    """In early January Treasury has no CSV for the new year (HTTP 404)."""
+
+    def setUp(self) -> None:
+        from datetime import date
+
+        self.this_year = date.today().year
+        self.csv = _fixture_text("treasury_nominal_curve.csv")
+
+    def test_404_for_the_new_year_falls_back_to_last_year(self) -> None:
+        from digital_oracle.http import HttpClientError
+
+        client = YearRolloverClient(HttpClientError("request failed (HTTP 404)", status=404), self.csv)
+        curve = USTreasuryProvider(http_client=client).latest_yield_curve()
+        self.assertIsNotNone(curve)
+        self.assertEqual(client.years, [str(self.this_year), str(self.this_year - 1)])
+
+    def test_header_only_csv_falls_back_to_last_year(self) -> None:
+        client = YearRolloverClient('Date,"1 Mo","2 Yr","10 Yr"\n', self.csv)
+        curve = USTreasuryProvider(http_client=client).latest_yield_curve()
+        self.assertIsNotNone(curve)
+        self.assertEqual(len(client.years), 2)
+
+    def test_other_http_errors_still_surface(self) -> None:
+        from digital_oracle.http import HttpClientError
+
+        client = YearRolloverClient(HttpClientError("request failed (HTTP 503)", status=503), self.csv)
+        with self.assertRaises(HttpClientError):
+            USTreasuryProvider(http_client=client).latest_yield_curve()
+
+    def test_explicit_past_year_does_not_fall_back(self) -> None:
+        client = YearRolloverClient("", 'Date,"10 Yr"\n')
+        curve = USTreasuryProvider(http_client=client).latest_yield_curve(YieldCurveQuery(year=2019))
+        self.assertIsNone(curve)
+        self.assertEqual(client.years, ["2019"])
+
+
 if __name__ == "__main__":
     unittest.main()

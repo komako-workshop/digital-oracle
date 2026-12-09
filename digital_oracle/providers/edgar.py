@@ -4,6 +4,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from digital_oracle._version import __version__
 from digital_oracle.http import JsonHttpClient, UrllibJsonClient
 
 from .base import ProviderError, ProviderParseError, SignalProvider
@@ -55,16 +56,41 @@ class EdgarSearchHit:
     form_type: str
     file_number: str
     description: str
+    accession_number: str = ""
+    period_ending: str = ""
+
+
+def _first(value: object) -> str:
+    """EDGAR full-text search ships most fields as single-element lists."""
+    if isinstance(value, (list, tuple)):
+        return str(value[0]) if value else ""
+    if value is None:
+        return ""
+    return str(value)
 
 
 def _extract_description(source: Mapping[str, Any]) -> str:
     """Extract description from a search hit _source."""
-    display_names = source.get("display_names")
-    if isinstance(display_names, list):
-        return str(display_names[0]) if display_names else ""
-    if display_names is not None:
-        return str(display_names)
-    return ""
+    return _first(source.get("file_description")) or _first(source.get("display_names"))
+
+
+def _parse_search_hit(source: Mapping[str, Any]) -> EdgarSearchHit:
+    # The search index no longer carries ``entity_name`` / ``form_type``: the
+    # filer lives in ``display_names`` and the form in ``form``. The old keys
+    # are still read first so recorded snapshots keep parsing.
+    return EdgarSearchHit(
+        entity_name=_first(source.get("entity_name")) or _first(source.get("display_names")),
+        file_date=_first(source.get("file_date")),
+        form_type=(
+            _first(source.get("form_type"))
+            or _first(source.get("form"))
+            or _first(source.get("root_forms"))
+        ),
+        file_number=_first(source.get("file_num")),
+        description=_extract_description(source),
+        accession_number=_first(source.get("adsh")),
+        period_ending=_first(source.get("period_ending")),
+    )
 
 
 class EdgarProvider(SignalProvider):
@@ -84,7 +110,7 @@ class EdgarProvider(SignalProvider):
             # back to EDGAR_USER_EMAIL and then to a project address rather than
             # letting a bare EdgarProvider() 403 on every call.
             contact = user_email or os.environ.get("EDGAR_USER_EMAIL") or DEFAULT_CONTACT_EMAIL
-            ua = f"digital-oracle/0.1 ({contact})"
+            ua = f"digital-oracle/{__version__} ({contact})"
             http_client = UrllibJsonClient(headers={
                 "Accept": "application/json",
                 "User-Agent": ua,
@@ -105,10 +131,14 @@ class EdgarProvider(SignalProvider):
                 t = str(entry.get("ticker", "")).upper()
                 if t:
                     self._ticker_map[t] = dict(entry)
-        ticker_upper = ticker.upper()
-        entry = self._ticker_map.get(ticker_upper)
+        ticker_upper = ticker.strip().upper()
+        # SEC writes share classes with a dash (BRK-B), most other sources
+        # with a dot (BRK.B).
+        entry = self._ticker_map.get(ticker_upper) or self._ticker_map.get(
+            ticker_upper.replace(".", "-")
+        )
         if not entry:
-            raise ProviderError(f"ticker not found: {ticker}")
+            raise ProviderError(f"ticker not found in SEC company list: {ticker}")
         cik = str(entry["cik_str"]).zfill(10)
         return cik, str(entry.get("title", ""))
 
@@ -156,7 +186,7 @@ class EdgarProvider(SignalProvider):
                 )
 
         return EdgarInsiderSummary(
-            ticker=query.ticker.upper(),
+            ticker=query.ticker.strip().upper(),
             company_name=company_name,
             cik=cik,
             recent_form4s=tuple(form4_filings),
@@ -200,15 +230,7 @@ class EdgarProvider(SignalProvider):
             source = hit.get("_source", {})
             if not isinstance(source, Mapping):
                 continue
-            results.append(
-                EdgarSearchHit(
-                    entity_name=str(source.get("entity_name", "")),
-                    file_date=str(source.get("file_date", "")),
-                    form_type=str(source.get("form_type", "")),
-                    file_number=str(source.get("file_num", "")),
-                    description=_extract_description(source),
-                )
-            )
+            results.append(_parse_search_hit(source))
             if len(results) >= query.limit:
                 break
 

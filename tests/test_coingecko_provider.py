@@ -259,5 +259,23 @@ class CoinGeckoMarketTests(unittest.TestCase):
         self.assertEqual(url, f"{COINGECKO_BASE}/coins/markets")
 
 
+class CoinGecko24hChangeTests(unittest.TestCase):
+    """Without ``include_24hr_change`` the API omits the field and it is always None."""
+
+    def test_change_flag_is_requested_by_default(self) -> None:
+        client = FakeJsonClient(price_payload={"bitcoin": {"usd": 50000.0, "usd_24h_change": 2.5}})
+        prices = CoinGeckoProvider(http_client=client).get_prices(CoinGeckoPriceQuery(coin_ids=("bitcoin",)))
+        _url, params = client.calls[0]
+        self.assertIs(params["include_24hr_change"], True)
+        self.assertAlmostEqual(prices[0].price_change_24h_pct or 0.0, 2.5)
+
+    def test_change_flag_can_be_turned_off(self) -> None:
+        client = FakeJsonClient(price_payload={"bitcoin": {"usd": 50000.0}})
+        CoinGeckoProvider(http_client=client).get_prices(
+            CoinGeckoPriceQuery(coin_ids=("bitcoin",), include_24h_change=False)
+        )
+        self.assertIs(client.calls[0][1]["include_24hr_change"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

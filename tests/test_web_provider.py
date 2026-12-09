@@ -215,5 +215,62 @@ class TestWebSearchProviderDataModels(unittest.TestCase):
         self.assertIn("fetch_page", meta.capabilities)
 
 
+class TestDdgUrlCleaning(unittest.TestCase):
+    """DuckDuckGo serves either direct links or a redirect wrapper, by region."""
+
+    def test_redirect_wrapper_is_unwrapped(self):
+        from digital_oracle.providers.web import _clean_result_url
+
+        wrapped = "//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&rut=abc"
+        self.assertEqual(_clean_result_url(wrapped), "https://example.com/a?b=1")
+
+    def test_direct_and_protocol_relative_links(self):
+        from digital_oracle.providers.web import _clean_result_url
+
+        self.assertEqual(_clean_result_url(" https://example.com/x "), "https://example.com/x")
+        self.assertEqual(_clean_result_url("//example.com/x"), "https://example.com/x")
+
+    def test_parser_returns_unwrapped_urls(self):
+        html = SAMPLE_DDG_HTML.replace(
+            'href="https://example.com/page1"',
+            'href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpage1&amp;rut=x"',
+        )
+        results = _parse_ddg_results(html)
+        self.assertEqual(results[0]["url"], "https://example.com/page1")
+        self.assertEqual(results[1]["url"], "https://example.com/page2")
+
+
+class TestUrllibSearchClientErrors(unittest.TestCase):
+    def test_http_error_becomes_provider_error_with_status(self):
+        import io
+        from email.message import Message
+        from unittest import mock
+        from urllib.error import HTTPError
+
+        from digital_oracle.providers import web as web_module
+        from digital_oracle.providers.base import ProviderError
+
+        error = HTTPError("https://example.com", 403, "Forbidden", Message(), io.BytesIO(b""))
+        with mock.patch.object(web_module, "urlopen", side_effect=error) as opened:
+            with self.assertRaises(ProviderError) as ctx:
+                web_module.UrllibSearchClient(retry_delay_seconds=0).fetch("https://example.com")
+        self.assertIn("HTTP 403", str(ctx.exception))
+        self.assertEqual(opened.call_count, 1)
+
+    def test_dropped_connection_is_retried(self):
+        import http.client
+        from unittest import mock
+
+        from digital_oracle.providers import web as web_module
+        from digital_oracle.providers.base import ProviderError
+
+        with mock.patch.object(
+            web_module, "urlopen", side_effect=http.client.RemoteDisconnected("closed")
+        ) as opened:
+            with self.assertRaises(ProviderError):
+                web_module.UrllibSearchClient(retry_attempts=2, retry_delay_seconds=0).fetch("https://example.com")
+        self.assertEqual(opened.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

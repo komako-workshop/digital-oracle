@@ -7,6 +7,7 @@ and plain urllib for page fetching.  All parsing uses stdlib only
 
 from __future__ import annotations
 
+import http.client
 import re
 import threading
 import time
@@ -15,10 +16,15 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Protocol
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
+from ..http import DEFAULT_USER_AGENT
 from .base import ProviderError, SignalProvider
+
+# Below-HTTP failures worth retrying; see digital_oracle.http for why the
+# http.client ones are listed separately from URLError.
+_TRANSIENT_ERRORS = (URLError, TimeoutError, ConnectionError, http.client.HTTPException)
 
 
 # Global rate limiter for DDG searches to avoid CAPTCHA triggers.
@@ -51,7 +57,7 @@ class UrllibSearchClient:
     timeout_seconds: float = 20.0
     retry_attempts: int = 3
     retry_delay_seconds: float = 1.0
-    user_agent: str = "digital-oracle/0.1"
+    user_agent: str = DEFAULT_USER_AGENT
 
     def fetch(self, url: str, *, headers: dict[str, str] | None = None) -> str:
         hdrs = {
@@ -68,9 +74,10 @@ class UrllibSearchClient:
                 with urlopen(req, timeout=self.timeout_seconds) as resp:
                     charset = resp.headers.get_content_charset() or "utf-8"
                     return resp.read().decode(charset, errors="replace")
-            except HTTPError:
-                raise
-            except (URLError, TimeoutError) as exc:
+            except HTTPError as exc:
+                # Usually a paywall or bot wall; retrying will not change it.
+                raise ProviderError(f"web fetch failed (HTTP {exc.code}): {url}") from exc
+            except _TRANSIENT_ERRORS as exc:
                 last_error = exc
                 if attempt >= self.retry_attempts:
                     break
@@ -167,8 +174,32 @@ class _DuckDuckGoParser(HTMLParser):
         super().close()
 
 
+def _clean_result_url(url: str) -> str:
+    """Undo DuckDuckGo's redirect wrapper and protocol-relative links.
+
+    Depending on region and client, results are either direct links or
+    ``//duckduckgo.com/l/?uddg=<percent-encoded target>&rut=...``.
+    """
+    url = url.strip()
+    if url.startswith("//"):
+        url = "https:" + url
+    parsed = urlparse(url)
+    if parsed.netloc.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+        target = parse_qs(parsed.query).get("uddg")
+        if target and target[0]:
+            return target[0]
+    return url
+
+
 def _parse_ddg_results(html: str) -> list[dict[str, str]]:
     """Parse DuckDuckGo HTML results into a list of {title, url, snippet}."""
+    results = _extract_ddg_results(html)
+    for result in results:
+        result["url"] = _clean_result_url(result.get("url", ""))
+    return results
+
+
+def _extract_ddg_results(html: str) -> list[dict[str, str]]:
     parser = _DuckDuckGoParser()
     parser.feed(html)
     parser.close()
@@ -352,7 +383,7 @@ class WebSearchProvider(SignalProvider):
                 DDG_HTML_URL,
                 data=form_data,
                 headers={
-                    "User-Agent": "digital-oracle/0.1",
+                    "User-Agent": DEFAULT_USER_AGENT,
                     "Content-Type": "application/x-www-form-urlencoded",
                     "Accept": "text/html",
                     "Accept-Language": "en-US,en;q=0.9",
@@ -362,7 +393,7 @@ class WebSearchProvider(SignalProvider):
             try:
                 with urlopen(req, timeout=20.0) as resp:
                     html = resp.read().decode("utf-8", errors="replace")
-            except (HTTPError, URLError, TimeoutError) as exc:
+            except _TRANSIENT_ERRORS as exc:  # HTTPError is a URLError
                 last_error = exc
                 if attempt >= self._MAX_RETRIES:
                     break

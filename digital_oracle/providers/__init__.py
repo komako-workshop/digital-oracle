@@ -63,6 +63,8 @@ from .kalshi import (
     KalshiOrderBook,
     KalshiOrderLevel,
     KalshiProvider,
+    KalshiSeries,
+    KalshiSeriesQuery,
 )
 from .polymarket import (
     OrderBook,
@@ -175,6 +177,8 @@ __all__ = [
     "KalshiOrderBook",
     "KalshiOrderLevel",
     "KalshiProvider",
+    "KalshiSeries",
+    "KalshiSeriesQuery",
     "OptionContract",
     "OptionGreeks",
     "OptionsChain",

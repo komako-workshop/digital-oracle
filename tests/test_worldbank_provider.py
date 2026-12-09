@@ -223,5 +223,27 @@ class WorldBankProviderMetadataTests(unittest.TestCase):
         self.assertEqual(meta.capabilities, ("indicators",))
 
 
+class WorldBankDefaultsAndErrorsTests(unittest.TestCase):
+    def test_default_date_range_tracks_the_current_year(self) -> None:
+        from datetime import date
+
+        this_year = date.today().year
+        query = WorldBankQuery(indicator="NY.GDP.MKTP.CD")
+        self.assertEqual(query.date_range, f"{this_year - 11}:{this_year}")
+
+    def test_explicit_date_range_is_kept(self) -> None:
+        self.assertEqual(WorldBankQuery(indicator="X", date_range="2000:2005").date_range, "2000:2005")
+
+    def test_api_error_envelope_is_reported_with_its_reason(self) -> None:
+        from digital_oracle.providers.base import ProviderError
+
+        envelope = [{"message": [{"id": "120", "key": "Invalid value", "value": "The provided parameter value is not valid"}]}]
+        provider = WorldBankProvider(http_client=FakeJsonClient(envelope))
+        with self.assertRaises(ProviderError) as ctx:
+            provider.get_indicator(WorldBankQuery(indicator="NOT.REAL", countries=("US",)))
+        self.assertIn("not valid", str(ctx.exception))
+        self.assertIn("NOT.REAL", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

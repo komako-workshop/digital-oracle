@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol
 
+from digital_oracle.cache import TTLCache
 from digital_oracle.http import JsonHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float
@@ -40,6 +41,44 @@ def _cent_probability(value: object) -> float | None:
     return raw / 100.0
 
 
+def _price(raw: Mapping[str, Any], name: str) -> float | None:
+    """Read a quote as a 0-1 probability.
+
+    Kalshi now ships prices as dollar strings (``yes_bid_dollars: "0.0600"``).
+    The integer-cent fields this provider was written against (``yes_bid: 6``)
+    were removed from the API, so they are only a fallback for old snapshots.
+    """
+    dollars = _coerce_float(raw.get(f"{name}_dollars"))
+    if dollars is not None:
+        return dollars
+    return _cent_probability(raw.get(name))
+
+
+def _quantity(raw: Mapping[str, Any], name: str) -> float | None:
+    """Read a contract count: fixed-point string (``volume_fp``) or legacy number."""
+    fixed_point = _coerce_float(raw.get(f"{name}_fp"))
+    if fixed_point is not None:
+        return fixed_point
+    return _coerce_float(raw.get(name))
+
+
+def _first_float(*values: object) -> float | None:
+    for value in values:
+        number = _coerce_float(value)
+        if number is not None:
+            return number
+    return None
+
+
+def _text(raw: Mapping[str, Any], name: str) -> str | None:
+    value = raw.get(name)
+    return value if isinstance(value, str) else None
+
+
+#: The series catalogue changes rarely and the full listing is ~20 MB.
+SERIES_TTL_SECONDS = 3600.0
+
+
 @dataclass(frozen=True)
 class KalshiMarketQuery:
     limit: int = 20
@@ -49,6 +88,29 @@ class KalshiMarketQuery:
     series_ticker: str | None = None
     tickers: tuple[str, ...] = ()
     exclude_multivariate: bool = True
+
+
+@dataclass(frozen=True)
+class KalshiSeriesQuery:
+    """Find series tickers by topic — Kalshi has no keyword search on markets."""
+
+    #: Server-side filter, e.g. "Economics", "Financials", "Commodities",
+    #: "Crypto", "Politics", "Elections". Strongly recommended: the unfiltered
+    #: catalogue is ~20 MB.
+    category: str | None = None
+    #: Client-side, case-insensitive. Every word must appear in the series
+    #: title, ticker or tags ("fed funds" matches "Fed funds rate").
+    title_contains: str | None = None
+    limit: int = 50
+
+
+@dataclass(frozen=True)
+class KalshiSeries:
+    ticker: str
+    title: str
+    category: str | None
+    frequency: str | None
+    tags: tuple[str, ...] = ()
 
 
 @dataclass
@@ -89,11 +151,21 @@ class KalshiMarket:
     def yes_probability(self) -> float | None:
         """Probability estimate for the "yes" outcome.
 
-        Returns the midpoint of yes_bid/yes_ask when both are available,
-        otherwise falls back to last_price.  This keeps the API consistent
-        with PolymarketMarket.yes_probability.
+        Midpoint of yes_bid/yes_ask when the book is two-sided, otherwise the
+        last trade.  Kalshi reports an empty side as bid ``0`` / ask ``1``, so a
+        naive midpoint would read every untraded market as a coin flip; those
+        placeholder quotes are not treated as prices.  Returns ``None`` when the
+        market has neither a real quote nor a trade.
         """
-        return self.midpoint if self.midpoint is not None else self.last_price
+        has_bid = self.yes_bid is not None and self.yes_bid > 0.0
+        has_ask = self.yes_ask is not None and self.yes_ask < 1.0
+        if has_bid and has_ask:
+            return self.midpoint
+        if self.last_price is not None and self.last_price > 0.0:
+            return self.last_price
+        if has_bid or has_ask:
+            return self.midpoint
+        return None
 
 
 @dataclass
@@ -185,6 +257,41 @@ class KalshiProvider(SignalProvider):
 
     def __init__(self, http_client: KalshiHttpClient | None = None):
         self.http_client = http_client or UrllibJsonClient()
+        self._series_cache = TTLCache(max_entries=32)
+
+    def list_series(self, query: KalshiSeriesQuery | None = None) -> list[KalshiSeries]:
+        """List series (the ``series_ticker`` values ``list_markets`` filters on).
+
+        Current series are prefixed ``KX``; un-prefixed tickers are legacy
+        series that usually have no open markets, so they are sorted last.
+        """
+        query = query or KalshiSeriesQuery()
+        payload = self._series_cache.get_or_call(
+            query.category,
+            SERIES_TTL_SECONDS,
+            lambda: self.http_client.get_json(
+                f"{KALSHI_API_URL}/series", params={"category": query.category}
+            ),
+        )
+        words = (query.title_contains or "").lower().split()
+        matches: list[KalshiSeries] = []
+        for raw in _unwrap_list(payload, key="series"):
+            if not isinstance(raw, Mapping):
+                continue
+            raw_tags = raw.get("tags")
+            tags = tuple(str(tag) for tag in raw_tags) if isinstance(raw_tags, list) else ()
+            series = KalshiSeries(
+                ticker=str(raw.get("ticker", "")),
+                title=str(raw.get("title", "")),
+                category=_text(raw, "category"),
+                frequency=_text(raw, "frequency"),
+                tags=tags,
+            )
+            haystack = " ".join((series.title, series.ticker, *series.tags)).lower()
+            if all(word in haystack for word in words):
+                matches.append(series)
+        matches.sort(key=lambda item: (not item.ticker.startswith("KX"), item.ticker))
+        return matches[: max(0, query.limit)]
 
     def list_markets(self, query: KalshiMarketQuery | None = None) -> list[KalshiMarket]:
         query = query or KalshiMarketQuery()
@@ -275,15 +382,15 @@ class KalshiProvider(SignalProvider):
             subtitle=raw.get("subtitle") if isinstance(raw.get("subtitle"), str) else None,
             yes_sub_title=raw.get("yes_sub_title") if isinstance(raw.get("yes_sub_title"), str) else None,
             no_sub_title=raw.get("no_sub_title") if isinstance(raw.get("no_sub_title"), str) else None,
-            yes_bid=_cent_probability(raw.get("yes_bid")),
-            yes_ask=_cent_probability(raw.get("yes_ask")),
-            no_bid=_cent_probability(raw.get("no_bid")),
-            no_ask=_cent_probability(raw.get("no_ask")),
-            last_price=_cent_probability(raw.get("last_price")),
-            volume=_coerce_float(raw.get("volume")),
-            volume_24h=_coerce_float(raw.get("volume_24h")),
-            open_interest=_coerce_float(raw.get("open_interest")),
-            liquidity=_coerce_float(raw.get("liquidity")),
+            yes_bid=_price(raw, "yes_bid"),
+            yes_ask=_price(raw, "yes_ask"),
+            no_bid=_price(raw, "no_bid"),
+            no_ask=_price(raw, "no_ask"),
+            last_price=_price(raw, "last_price"),
+            volume=_quantity(raw, "volume"),
+            volume_24h=_quantity(raw, "volume_24h"),
+            open_interest=_quantity(raw, "open_interest"),
+            liquidity=_first_float(raw.get("liquidity_dollars"), raw.get("liquidity")),
             strike_type=raw.get("strike_type") if isinstance(raw.get("strike_type"), str) else None,
             floor_strike=_coerce_float(raw.get("floor_strike")),
             open_time=raw.get("open_time") if isinstance(raw.get("open_time"), str) else None,

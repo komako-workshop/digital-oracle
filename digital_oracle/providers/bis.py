@@ -5,16 +5,31 @@ from dataclasses import dataclass, field
 from io import StringIO
 from typing import Protocol
 
-from digital_oracle.http import TextHttpClient, UrllibJsonClient
+from digital_oracle.http import HttpClientError, TextHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float
-from .base import ProviderParseError, SignalProvider
+from .base import ProviderError, ProviderParseError, SignalProvider
 
 BIS_BASE_URL = "https://stats.bis.org/api/v1"
 
 
 class BisHttpClient(TextHttpClient, Protocol):
     pass
+
+
+#: BIS files the euro area under "XM". The codes people actually type for it
+#: are accepted and translated.
+_AREA_ALIASES = {"EU": "XM", "EA": "XM", "EZ": "XM", "EMU": "XM", "UK": "GB"}
+
+
+def _area_codes(countries: tuple[str, ...]) -> str:
+    codes: list[str] = []
+    for country in countries:
+        code = country.strip().upper()
+        code = _AREA_ALIASES.get(code, code)
+        if code and code not in codes:
+            codes.append(code)
+    return "+".join(codes)
 
 
 @dataclass(frozen=True)
@@ -62,34 +77,41 @@ class BisProvider(SignalProvider):
 
     def get_policy_rates(self, query: BisRateQuery | None = None) -> list[BisPolicyRate]:
         query = query or BisRateQuery()
-        country_codes = "+".join(query.countries)
+        country_codes = _area_codes(query.countries)
         url = f"{BIS_BASE_URL}/data/WS_CBPOL/M.{country_codes}"
-        payload = self.http_client.get_text(
-            url,
-            params={
-                "startPeriod": query.start_year,
-                "detail": "dataonly",
-                "format": "csv",
-            },
-        )
+        payload = self._get_csv(url, query.start_year, what="policy-rate", codes=country_codes)
         return self._parse_policy_rates_csv(payload)
 
     def get_credit_to_gdp(self, query: BisCreditGapQuery | None = None) -> list[BisCreditGap]:
         query = query or BisCreditGapQuery()
-        country_codes = "+".join(query.countries)
+        country_codes = _area_codes(query.countries)
         # Dimensions are FREQ.BORROWERS_CTY.TC_BORROWERS.TC_LENDERS.CG_DTYPE.
         # Pinning CG_DTYPE is what separates the gap (≈ -12 for the US) from the
         # raw credit-to-GDP ratio (≈ 142); leaving it open returns the ratio.
         url = f"{BIS_BASE_URL}/data/WS_CREDIT_GAP/Q.{country_codes}.P.A.{query.series}"
-        payload = self.http_client.get_text(
-            url,
-            params={
-                "startPeriod": query.start_year,
-                "detail": "dataonly",
-                "format": "csv",
-            },
-        )
+        payload = self._get_csv(url, query.start_year, what="credit-gap", codes=country_codes)
         return self._parse_credit_gap_csv(payload)
+
+    def _get_csv(self, url: str, start_year: int, *, what: str, codes: str) -> str:
+        try:
+            return self.http_client.get_text(
+                url,
+                params={
+                    "startPeriod": start_year,
+                    "detail": "dataonly",
+                    "format": "csv",
+                },
+            )
+        except HttpClientError as exc:
+            if exc.status != 404:
+                raise
+            # BIS answers 404 when no requested area has the series — typically
+            # a euro-area member, whose policy rate is the ECB's.
+            raise ProviderError(
+                f"BIS has no {what} series for {codes!r} from {start_year}. Use ISO-2 "
+                "codes (US, CN, JP, GB); the euro area is 'XM' and its members "
+                "(DE, FR, IT…) have no policy rate of their own."
+            ) from exc
 
     def _parse_policy_rates_csv(self, payload: str) -> list[BisPolicyRate]:
         reader = csv.DictReader(StringIO(payload))

@@ -305,5 +305,78 @@ class EdgarProviderMetadataTests(unittest.TestCase):
         self.assertIn("filings_search", meta.capabilities)
 
 
+LIVE_SEARCH_RESPONSE = {
+    "hits": {
+        "total": {"value": 10000, "relation": "gte"},
+        "hits": [
+            {
+                "_id": "0001161697-21-000289:ex_99-1.htm",
+                "_source": {
+                    "ciks": ["0001498148"],
+                    "period_ending": "2021-02-28",
+                    "file_num": ["000-55079"],
+                    "display_names": [
+                        "Artificial Intelligence Technology Solutions Inc.  (AITX)  (CIK 0001498148)"
+                    ],
+                    "root_forms": ["10-K"],
+                    "file_date": "2021-06-01",
+                    "form": "10-K",
+                    "adsh": "0001161697-21-000289",
+                    "file_type": "EX-99",
+                    "file_description": "INSIDER TRADING POLICY",
+                },
+            },
+            {
+                "_id": "0000000000-24-000001:doc.htm",
+                "_source": {
+                    "display_names": [],
+                    "root_forms": ["8-K"],
+                    "file_date": "2024-01-02",
+                    "file_num": [],
+                },
+            },
+        ],
+    }
+}
+
+
+class EdgarLiveSearchShapeTests(unittest.TestCase):
+    """EDGAR full-text search renamed its fields and wraps most values in lists."""
+
+    def setUp(self) -> None:
+        client = FakeJsonClient(search_payload=LIVE_SEARCH_RESPONSE)
+        self.hits = EdgarProvider(http_client=client).search_filings(EdgarSearchQuery(query="AI"))
+
+    def test_entity_and_form_come_from_the_renamed_fields(self) -> None:
+        hit = self.hits[0]
+        self.assertTrue(hit.entity_name.startswith("Artificial Intelligence Technology Solutions"))
+        self.assertEqual(hit.form_type, "10-K")
+        self.assertEqual(hit.file_date, "2021-06-01")
+
+    def test_list_wrapped_values_are_unwrapped(self) -> None:
+        hit = self.hits[0]
+        self.assertEqual(hit.file_number, "000-55079")
+        self.assertEqual(hit.accession_number, "0001161697-21-000289")
+        self.assertEqual(hit.period_ending, "2021-02-28")
+        self.assertEqual(hit.description, "INSIDER TRADING POLICY")
+
+    def test_sparse_hit_degrades_to_empty_strings(self) -> None:
+        hit = self.hits[1]
+        self.assertEqual(hit.entity_name, "")
+        self.assertEqual(hit.form_type, "8-K")
+        self.assertEqual(hit.file_number, "")
+
+
+class EdgarTickerNormalisationTests(unittest.TestCase):
+    def test_dot_share_class_resolves_to_sec_dash_form(self) -> None:
+        tickers = {"0": {"cik_str": 1067983, "ticker": "BRK-B", "title": "BERKSHIRE HATHAWAY INC"}}
+        submissions = {"filings": {"recent": {"form": ["4"], "accessionNumber": ["a"], "filingDate": ["2026-01-02"]}}}
+        client = FakeJsonClient(tickers_payload=tickers, submissions_payload=submissions)
+        summary = EdgarProvider(http_client=client).get_insider_transactions(EdgarInsiderQuery(ticker=" brk.b "))
+        self.assertEqual(summary.ticker, "BRK.B")
+        self.assertEqual(summary.cik, "0001067983")
+        self.assertEqual(summary.total_form4_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

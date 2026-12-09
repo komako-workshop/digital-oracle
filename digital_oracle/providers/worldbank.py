@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Mapping, Protocol
 
 from digital_oracle.http import JsonHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float
-from .base import ProviderParseError, SignalProvider
+from .base import ProviderError, ProviderParseError, SignalProvider
 
 WORLDBANK_BASE = "https://api.worldbank.org/v2"
 
@@ -15,11 +16,17 @@ class WorldBankHttpClient(JsonHttpClient, Protocol):
     pass
 
 
+def _default_date_range() -> str:
+    """The trailing ~decade, ending this year (the latest year is often still null)."""
+    this_year = date.today().year
+    return f"{this_year - 11}:{this_year}"
+
+
 @dataclass(frozen=True)
 class WorldBankQuery:
     indicator: str  # e.g. "NY.GDP.MKTP.CD"
     countries: tuple[str, ...] = ("US", "CN")
-    date_range: str = "2015:2025"
+    date_range: str = field(default_factory=_default_date_range)  # "YYYY:YYYY"
     per_page: int = 500
 
 
@@ -59,6 +66,20 @@ class WorldBankProvider(SignalProvider):
                 "per_page": query.per_page,
             },
         )
+
+        # An unknown indicator or country comes back as HTTP 200 with a
+        # one-element error envelope; report what the API said instead of a
+        # generic shape error.
+        if isinstance(payload, list) and payload and isinstance(payload[0], Mapping):
+            messages = payload[0].get("message")
+            if isinstance(messages, list):
+                reasons = "; ".join(
+                    str(item.get("value", "")) for item in messages if isinstance(item, Mapping)
+                )
+                raise ProviderError(
+                    f"World Bank rejected the query for {query.indicator!r} / "
+                    f"{countries_str}: {reasons or 'unknown reason'}"
+                )
 
         if not isinstance(payload, list) or len(payload) < 2:
             raise ProviderParseError(
