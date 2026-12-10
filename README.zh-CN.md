@@ -1,14 +1,10 @@
 [English](README.md) | **中文**
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">
-    <img src="assets/logo-badge.svg" width="104" height="104" alt="Digital Oracle 标志：一只以绿色阳线为瞳孔的眼睛">
-  </picture>
+  <a href="https://oracle.komako.me">
+    <img src="assets/banner.svg" width="100%" alt="Digital Oracle — 别读新闻，读市场价格。24 路免 API Key 实时金融数据源。">
+  </a>
 </p>
-
-# Digital Oracle 📈
 
 **让 AI Agent 用市场价格、而不是观点，来回答「概率是多少」的开源 Skill。**
 

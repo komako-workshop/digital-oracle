@@ -1,14 +1,10 @@
 **English** | [中文](README.zh-CN.md)
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">
-    <img src="assets/logo-badge.svg" width="104" height="104" alt="Digital Oracle logo: an eye whose pupil is a green candlestick">
-  </picture>
+  <a href="https://oracle.komako.me">
+    <img src="assets/banner.svg" width="100%" alt="Digital Oracle — Don't read news. Read market prices. 24 live zero-API-key financial data sources.">
+  </a>
 </p>
-
-# Digital Oracle 📈
 
 **An Agent Skill that answers "what are the odds?" from market prices instead of opinions.**
 
