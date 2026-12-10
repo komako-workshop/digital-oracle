@@ -78,7 +78,7 @@ Everything from v1.1 still imports and behaves the same, and there is still no A
 Three bugs found by installing the skill into an empty environment and asking it real questions:
 
 - **No made-up options numbers before the open.** Before the US open Yahoo serves options with bid 0 / ask 0, and v1.2.0 turned that into an "ATM IV" of 0.78% and an expected move of 0. Now `atm_iv` and `implied_move()` are `None` and `chain.quote_warning` says why; unquoted contracts carry no IV or Greeks.
-- **`kalshi_signal("KXFED")` answers about the next meeting.** It used to read the first 100 contracts and pick the most-traded one — a meeting a year out. It now pages through the whole series, quotes the nearest open event and reports its full strike ladder; `event_ticker=` picks another meeting, and `KalshiProvider.list_all_markets` follows the cursor for you.
+- **`kalshi_signal("KXFED")` answers about the next meeting.** It used to read the first 100 contracts and pick the most-traded one — a meeting a year out. It now pages through the whole series, quotes the nearest open event and reports that event's strike ladder in the notes; `event_ticker=` picks another meeting, and `KalshiProvider.list_all_markets` follows the cursor for you.
 - **`uv run --no-project --with yfinance`.** Without `--no-project`, `uv` built a `.venv` inside the installed skill folder.
 
 ## What it can answer

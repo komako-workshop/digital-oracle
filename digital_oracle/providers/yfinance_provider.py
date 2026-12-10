@@ -158,8 +158,8 @@ class OptionContract:
 
     @property
     def has_two_sided_quote(self) -> bool:
-        """Both a bid and an ask above zero — what an at-the-money contract always has in a live market."""
-        return _is_positive(self.bid) and _is_positive(self.ask)
+        """A bid and an ask above zero, not crossed — what an at-the-money contract always has in a live market."""
+        return _is_positive(self.bid) and _is_positive(self.ask) and self.ask >= self.bid  # type: ignore[operator]
 
 
 @dataclass(frozen=True)
@@ -274,9 +274,10 @@ class OptionsChain:
         put = self.atm_put
         if call is None or put is None or self.underlying_price is None:
             return None
-        if not self.atm_quoted or call.mid is None or put.mid is None or self.underlying_price <= 0:
+        if not self.atm_quoted or self.underlying_price <= 0:
             return None
-        return (call.mid + put.mid) / self.underlying_price
+        straddle = sum((leg.bid + leg.ask) / 2.0 for leg in (call, put))  # type: ignore[operator]
+        return straddle / self.underlying_price
 
     @property
     def put_call_volume_ratio(self) -> float | None:

@@ -648,10 +648,11 @@ class SkillContractTests(unittest.TestCase):
         self.assertIsNone(parameters["event_ticker"].default)
         reference = read("references/providers.md")
         for phrase in ('`prefer="nearest"`', '`event_ticker="KXFED-27MAR"`', '`prefer="volume"`', "`output.notes`",
-                       "kalshi.list_all_markets("):
+                       "kalshi.list_all_markets(", "or the 40 around the quoted", "raises ProviderError"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, reference)
         self.assertIn('f"NOTE {note}"', "\n".join(python_blocks("SKILL.md")), "the example must print the notes")
+        self.assertEqual(signals_module._KALSHI_NOTE_STRIKES, 40, "the reference states this number")
 
     def test_snapshot_is_an_optional_shortcut_not_a_first_step(self) -> None:
         """Design decision: the agent routes by the atlas. Presets must not become the workflow."""

@@ -11,6 +11,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from digital_oracle.providers import KalshiMarketQuery, KalshiProvider, KalshiSeriesQuery
+from digital_oracle.providers.base import ProviderError
+from digital_oracle.providers.kalshi import MAX_PAGE_SIZE
 
 
 def _fixture_json(name: str) -> Any:
@@ -131,13 +133,13 @@ class KalshiPaginationTests(unittest.TestCase):
         tickers, client = self.collect(
             {None: (["KXFED-27DEC-T1", "KXFED-27DEC-T2"], "c2"), "c2": (["KXFED-27MAR-T1"], "c3"),
              "c3": (["KXFED-27JAN-T1"], "")},
-            KalshiMarketQuery(series_ticker="KXFED", limit=2),
+            KalshiMarketQuery(series_ticker="KXFED"),
         )
         self.assertEqual(tickers, ["KXFED-27DEC-T1", "KXFED-27DEC-T2", "KXFED-27MAR-T1", "KXFED-27JAN-T1"])
         self.assertEqual([call["cursor"] for call in client.calls], [None, "c2", "c3"])
-        for call in client.calls:  # every page repeats the filters
+        for call in client.calls:  # every page repeats the filters, at the largest page Kalshi serves
             self.assertEqual((call["limit"], call["series_ticker"], call["status"], call["mve_filter"]),
-                             (2, "KXFED", "open", "exclude"))
+                             (1000, "KXFED", "open", "exclude"))
 
     def test_single_page_makes_one_request(self) -> None:
         for last_cursor in ("", None):  # Kalshi sends "" on the last page; a missing key means the same
@@ -146,13 +148,24 @@ class KalshiPaginationTests(unittest.TestCase):
                 self.assertEqual(tickers, ["KXFED-27JAN-T1"])
                 self.assertEqual(len(client.calls), 1)
 
-    def test_max_pages_bounds_an_endless_cursor(self) -> None:
+    def test_max_pages_bounds_an_endless_cursor_and_says_so(self) -> None:
         pages = {None: (["A-0"], "c1")}
         pages.update({f"c{index}": ([f"A-{index}"], f"c{index + 1}") for index in range(1, 50)})
-        tickers, client = self.collect(pages, max_pages=4)
-        self.assertEqual(tickers, ["A-0", "A-1", "A-2", "A-3"])
+        client = PagedMarketsClient(pages)
+        with self.assertRaises(ProviderError) as caught:
+            KalshiProvider(http_client=client).list_all_markets(max_pages=4)
         self.assertEqual(len(client.calls), 4)
-        self.assertEqual(len(self.collect(pages)[1].calls), 10)  # the default bound
+        self.assertEqual(str(caught.exception), "Kalshi listing did not end after 4 pages (4 markets): "
+                                                "narrow the query with event_ticker or raise max_pages")
+        client = PagedMarketsClient(pages)
+        with self.assertRaises(ProviderError):
+            KalshiProvider(http_client=client).list_all_markets()
+        self.assertEqual(len(client.calls), 10)  # the default bound
+
+    def test_listing_that_ends_on_the_last_allowed_page_is_complete(self) -> None:
+        tickers, client = self.collect({None: (["A-1"], "c2"), "c2": (["A-2"], "")}, max_pages=2)
+        self.assertEqual(tickers, ["A-1", "A-2"])
+        self.assertEqual(len(client.calls), 2)
 
     def test_a_cursor_that_repeats_stops_the_loop(self) -> None:
         tickers, client = self.collect({None: (["A-1"], "loop"), "loop": (["A-2"], "loop")}, max_pages=50)
@@ -183,10 +196,13 @@ class KalshiPaginationTests(unittest.TestCase):
         self.assertEqual([market.ticker for market in markets], ["A-1"])
         self.assertEqual(len(client.calls), 1)
 
-    def test_page_size_ceiling_matches_the_api(self) -> None:
-        from digital_oracle.providers.kalshi import MAX_PAGE_SIZE
-
+    def test_default_query_does_not_truncate_a_series(self) -> None:
+        """``KalshiMarketQuery().limit`` is 20; as a page size, ten pages of it would stop at 200 of KXFED's 225."""
         self.assertEqual(MAX_PAGE_SIZE, 1000)  # limit=1001 is an HTTP 400
+        for query in (None, KalshiMarketQuery(series_ticker="KXFED"), KalshiMarketQuery(limit=5)):
+            with self.subTest(query=query):
+                _, client = self.collect({None: (["A-1"], "")}, query)
+                self.assertEqual(client.calls[0]["limit"], MAX_PAGE_SIZE)
 
 
 class DollarsClient:

@@ -34,7 +34,7 @@ from .providers.fiscal_data import FiscalDataProvider
 from .providers.fred import FredProvider
 from .providers.gpu_spot import DEFAULT_MODELS, GpuSpotProvider
 from .providers.hyperliquid import HyperliquidProvider
-from .providers.kalshi import MAX_PAGE_SIZE as KALSHI_PAGE_SIZE
+from .providers._coerce import _coerce_float
 from .providers.kalshi import KalshiMarket, KalshiMarketQuery, KalshiProvider
 from .providers.nyfed import NyFedProvider
 from .providers.polymarket import PolymarketProvider
@@ -830,9 +830,7 @@ def polymarket_signal(query: str, *, label: str | None = None, max_markets: int 
 #: Probabilities outside this band are pinned: the market has made up its mind.
 _UNDECIDED = (0.03, 0.97)
 
-#: How many strikes of the event the card's own context line carries, and how
-#: many the note does (a daily Bitcoin range event lists close to 200).
-_KALSHI_CARD_STRIKES = 6
+#: The most strikes one note lists (a daily Bitcoin range event has close to 200).
 _KALSHI_NOTE_STRIKES = 40
 
 _KALSHI_PREFERENCES = ("nearest", "volume")
@@ -848,6 +846,7 @@ def _nearest_kalshi_event(priced: Sequence[KalshiMarket]) -> list[KalshiMarket]:
 
     A series such as ``KXFED`` lists one event per meeting, more than a year
     out. Events nobody has traded yet are passed over when a traded one exists.
+    Kalshi sends every close time in UTC ("…Z"), so the strings sort by time.
     """
     events: dict[str, list[KalshiMarket]] = {}
     for market in priced:
@@ -861,27 +860,37 @@ def _nearest_kalshi_event(priced: Sequence[KalshiMarket]) -> list[KalshiMarket]:
     return min(traded or list(events.values()), key=closes)
 
 
-def _kalshi_strike_name(market: KalshiMarket) -> str:
-    return market.yes_sub_title or market.subtitle or market.ticker
+def _kalshi_strike(market: KalshiMarket) -> float | None:
+    """Where a market sits on its event's ladder.
+
+    The lowest bucket of a range event ("$44,800 or below") has no floor, only
+    a cap, so the cap stands in for it.
+    """
+    if market.floor_strike is not None:
+        return market.floor_strike
+    return _coerce_float(market.raw.get("cap_strike"))
 
 
 def _kalshi_ladder(markets: Sequence[KalshiMarket]) -> list[KalshiMarket]:
     """An event's markets in reading order: by strike, else most likely first."""
-    if all(market.floor_strike is not None for market in markets):
-        return sorted(markets, key=lambda market: (market.floor_strike, market.ticker))
+    strikes = {market.ticker: _kalshi_strike(market) for market in markets}
+    if all(strike is not None for strike in strikes.values()):
+        # At equal strike the floor-less "or below" bucket comes first.
+        return sorted(markets, key=lambda market: (strikes[market.ticker], market.floor_strike is not None, market.ticker))
     return sorted(markets, key=lambda market: (-(market.yes_probability or 0.0), market.ticker))
 
 
 def _kalshi_ladder_text(markets: Sequence[KalshiMarket]) -> str:
     # Half-cent midpoints matter in the tails: 3.5% hike odds must not print as 4%.
     return ", ".join(
-        f"{_kalshi_strike_name(market)} {f'{market.yes_probability * 100.0:.1f}'.rstrip('0').rstrip('.')}%"
+        f"{market.yes_sub_title or market.subtitle or market.ticker} "
+        f"{f'{market.yes_probability * 100.0:.1f}'.rstrip('0').rstrip('.')}%"
         for market in markets
     )
 
 
 def _kalshi_ladder_window(ladder: Sequence[KalshiMarket], chosen: KalshiMarket, width: int) -> list[KalshiMarket]:
-    """At most ``width`` strikes around the one on the card: where the probability actually turns."""
+    """At most ``width`` strikes around the quoted one: where the probability actually turns."""
     if len(ladder) <= width:
         return list(ladder)
     low, high = _UNDECIDED
@@ -909,53 +918,58 @@ def kalshi_signal(
     A series holds one event per date — ``KXFED`` has every upcoming FOMC
     meeting, each with its own ladder of strikes. By default the card is about
     the **nearest** open event (the next meeting), never a contract a year out
-    that happens to have traded more. Pass ``event_ticker`` (``"KXFED-27MAR"``)
-    to read a specific event, or ``prefer="volume"`` for the single most-traded
-    market of the whole series, whatever its date.
+    that happens to have traded more, and within it about the most-traded
+    strike the market is still undecided on.
 
-    Every open market is fetched (the listing is paginated), so no strike of the
-    chosen event is missing. The card carries the strikes around the one it
-    quotes; ``output.notes`` carries the event's whole ladder (the 40 strikes
-    around the quoted one when an event lists more).
+    ``event_ticker`` (``"KXFED-27MAR"``) reads that event instead of the
+    nearest. ``prefer="volume"`` takes the single most-traded market — of the
+    whole series, or of ``event_ticker`` when one is given — whatever its date
+    and however pinned its price.
+
+    Every open market is fetched (the listing is paginated), so no strike of
+    the chosen event is missing. ``output.notes`` carries the event's ladder:
+    every priced strike, or the 40 around the quoted one when there are more.
     """
     if prefer not in _KALSHI_PREFERENCES:
         raise ValueError(f"prefer must be one of {_KALSHI_PREFERENCES}, got {prefer!r}")
+    wanted_event = (event_ticker or "").strip().upper() or None  # Kalshi tickers are upper case
 
     def run(sources: SignalSources) -> SignalOutput:
         provider = sources.kalshi
         markets = provider.list_all_markets(
-            KalshiMarketQuery(series_ticker=series_ticker, event_ticker=event_ticker, limit=KALSHI_PAGE_SIZE)
+            KalshiMarketQuery(series_ticker=series_ticker, event_ticker=wanted_event)
         )
         priced = [market for market in markets if market.yes_probability is not None]
+        scope = f"event {wanted_event}" if wanted_event else "the series"
         if not priced:
-            scope = f"event {event_ticker} of Kalshi series {series_ticker}" if event_ticker else f"Kalshi series {series_ticker}"
-            raise RuntimeError(f"{scope} has no priced open market")
+            where = f"event {wanted_event} of Kalshi series {series_ticker}" if wanted_event else f"Kalshi series {series_ticker}"
+            raise RuntimeError(f"{where} has no priced open market")
         output = SignalOutput()
-        if event_ticker is None and prefer == "volume":
+        if prefer == "volume":
             market = max(priced, key=lambda item: item.volume or 0.0)
             event = [item for item in priced if item.event_ticker == market.event_ticker]
-            choice = "most-traded strike of the series"
+            choice = f"most-traded strike of {scope}"
         else:
-            event = priced if event_ticker is not None else _nearest_kalshi_event(priced)
+            event = priced if wanted_event else _nearest_kalshi_event(priced)
             # A strike pinned at 0% or 100% says nothing however much it has
             # traded; quote one the market is still undecided on.
             low, high = _UNDECIDED
             undecided = [item for item in event if low <= item.yes_probability <= high]
             market = max(undecided or event, key=lambda item: item.volume or 0.0)
-            which = "event" if event_ticker is not None else "nearest open event"
+            which = "event" if wanted_event else "nearest open event"
             choice = f"most-traded {'undecided ' if undecided else ''}strike of {which} {market.event_ticker}"
         ladder = _kalshi_ladder(event)
         closes = _kalshi_close(market)[:10]
         if len(ladder) > 1:
             shown = _kalshi_ladder_window(ladder, market, _KALSHI_NOTE_STRIKES)
-            scope = (
+            listed = (
                 f"all {len(ladder)} priced strikes" if len(shown) == len(ladder)
                 else f"{len(shown)} of {len(ladder)} priced strikes around the quoted one"
             )
             output.notes.append(
                 f"Kalshi {market.event_ticker}"
                 + (f" (closes {closes})" if closes else "")
-                + f", yes probability of {scope}: {_kalshi_ladder_text(shown)}."
+                + f", yes probability of {listed}: {_kalshi_ladder_text(shown)}."
             )
         delta_7d = delta_30d = None
         as_of = sources.current_date().isoformat()
@@ -967,17 +981,19 @@ def kalshi_signal(
             delta_30d = None if history.delta_30d is None else history.delta_30d * 100.0
         except Exception as exc:  # noqa: BLE001
             output.notes.append(f"Kalshi history unavailable for {market.ticker}: {type(exc).__name__}")
-        window = _kalshi_ladder_window(ladder, market, _KALSHI_CARD_STRIKES)
         output.add(
             make_card(
                 f"kalshi_{market.ticker.lower()}", "Kalshi",
                 f"{label}: {(market.title or market.ticker)[:80]}", market.yes_probability * 100.0, "%",
                 as_of, delta_7d=delta_7d, delta_30d=delta_30d, max_age_days=3, deadband=1.0,
+                # The ladder is in the notes, whole: a card line is cut to
+                # length, and half a number is worse than none.
                 context=_join(market.ticker,
                               f"volume {market.volume:,.0f} contracts" if market.volume else "",
                               f"closes {closes}" if closes else "",
-                              f"ladder: {_kalshi_ladder_text(window)}" if len(window) > 1 else "",
-                              f"CFTC-regulated event contract; {choice}"),
+                              choice,
+                              "CFTC-regulated event contract"
+                              + ("; the event's other strikes are in the notes" if len(ladder) > 1 else "")),
                 today=sources.today,
             )
         )

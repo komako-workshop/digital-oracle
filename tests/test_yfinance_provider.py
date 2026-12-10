@@ -811,6 +811,30 @@ class PartlyQuotedChainTests(unittest.TestCase):
         self.assertIsNone(chain.implied_move())
         self.assertIn("call bid 0.0 / ask 12.0", chain.quote_warning or "")
 
+    def test_crossed_quote_is_not_a_quote(self) -> None:
+        chain = self.chain_with(call={"bid": 5.0, "ask": 0.01, "impliedVolatility": 0.25},
+                                put={"bid": 3.2, "ask": 3.6, "impliedVolatility": 0.26})
+        self.assertFalse(chain.atm_call.has_two_sided_quote)  # type: ignore[union-attr]
+        self.assertIsNone(chain.atm_iv)
+        self.assertIsNone(chain.implied_move())
+        self.assertIn("call bid 5.0 / ask 0.01", chain.quote_warning or "")
+
+    def test_locked_quote_still_counts(self) -> None:
+        chain = self.chain_with(call={"bid": 5.2, "ask": 5.2, "impliedVolatility": 0.25},
+                                put={"bid": 3.4, "ask": 3.4, "impliedVolatility": 0.27})
+        self.assertAlmostEqual(chain.atm_iv, 0.26)
+        self.assertAlmostEqual(chain.implied_move(), 8.6 / 150.0)
+
+    def test_hand_built_chain_is_priced_off_bid_and_ask(self) -> None:
+        """Contracts built without ``mid`` still have a straddle when both legs are quoted."""
+        def leg(option_type: str, bid: float, ask: float) -> OptionContract:
+            return OptionContract(contract_symbol=option_type, option_type=option_type, expiration="2026-04-17",
+                                  strike=100.0, bid=bid, ask=ask, implied_volatility=0.2)
+        chain = OptionsChain(ticker="X", expiration="2026-04-17", underlying_price=100.0,
+                             calls=(leg("call", 2.0, 2.2),), puts=(leg("put", 1.8, 2.0),))
+        self.assertAlmostEqual(chain.implied_move(), 0.04)
+        self.assertIsNone(chain.quote_warning)
+
     def test_missing_quote_fields_are_named_in_the_warning(self) -> None:
         chain = self.chain_with(call={"bid": 5.0, "ask": 5.4, "impliedVolatility": 0.25},
                                 put={"impliedVolatility": 0.26})

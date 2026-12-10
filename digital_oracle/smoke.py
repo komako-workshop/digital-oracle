@@ -433,7 +433,7 @@ def build_checks() -> list[Check]:
         return f"{len(markets)} markets; {top.ticker} yes={top.yes_probability:.2f}"
 
     def kalshi_all() -> str:
-        markets = KalshiProvider().list_all_markets(KalshiMarketQuery(series_ticker="KXFED", limit=1000))
+        markets = KalshiProvider().list_all_markets(KalshiMarketQuery(series_ticker="KXFED"))
         need(markets, "KXFED series returned no open markets")
         need(len({m.ticker for m in markets}) == len(markets), "pagination returned a market twice")
         closes: dict[str, str] = {}

@@ -9,7 +9,7 @@ from digital_oracle.http import JsonHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float
 from ._series import Observation, delta_over_days, sorted_observations, utc_date_from_epoch
-from .base import ProviderParseError, SignalProvider
+from .base import ProviderError, ProviderParseError, SignalProvider
 
 KALSHI_API_URL = "https://api.elections.kalshi.com/trade-api/v2"
 
@@ -404,10 +404,14 @@ class KalshiProvider(SignalProvider):
     ) -> list[KalshiMarket]:
         """Every market matching ``query``, following the cursor page by page.
 
-        ``query.limit`` is the page size (up to :data:`MAX_PAGE_SIZE`) and
-        ``query.cursor`` the page to start from. Stops at the last page, or
-        after ``max_pages`` requests — a bound, so a cursor that never ends
-        cannot loop forever. A market repeated across pages is returned once.
+        Pages are always :data:`MAX_PAGE_SIZE` rows — ``query.limit`` is not
+        used here — starting from ``query.cursor``. A market repeated across
+        pages is returned once.
+
+        ``max_pages`` bounds the requests, so a cursor that never ends cannot
+        loop forever. A listing that is still going after that many pages
+        raises :class:`ProviderError` rather than returning a silent part of
+        the answer: narrow the query (``event_ticker``) or raise ``max_pages``.
         """
         if max_pages < 1:
             raise ValueError("max_pages must be at least 1")
@@ -417,15 +421,18 @@ class KalshiProvider(SignalProvider):
         seen_cursors: set[str] = set()
         cursor = query.cursor
         for _ in range(max_pages):
-            page, cursor = self._markets_page(replace(query, cursor=cursor))
+            page, cursor = self._markets_page(replace(query, limit=MAX_PAGE_SIZE, cursor=cursor))
             for market in page:
                 if market.ticker not in seen_tickers:
                     seen_tickers.add(market.ticker)
                     markets.append(market)
             if not page or not cursor or cursor in seen_cursors:
-                break
+                return markets
             seen_cursors.add(cursor)
-        return markets
+        raise ProviderError(
+            f"Kalshi listing did not end after {max_pages} pages ({len(markets)} markets): "
+            "narrow the query with event_ticker or raise max_pages"
+        )
 
     def _markets_page(self, query: KalshiMarketQuery) -> tuple[list[KalshiMarket], str | None]:
         """One page of markets and the cursor of the next (``None`` on the last page)."""

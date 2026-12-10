@@ -137,10 +137,12 @@ markets = kalshi.list_markets(KalshiMarketQuery(series_ticker="KXFED", limit=20)
 # date. KXFED lists ~25 strikes for each of ~9 meetings, so a small page cuts
 # the nearest meeting short. For a complete answer follow the cursor:
 everything = kalshi.list_all_markets(
-    KalshiMarketQuery(series_ticker="KXFED", limit=1000),   # limit = page size
-    max_pages=10,                                           # default; bounds the loop
+    KalshiMarketQuery(series_ticker="KXFED"),   # `limit` is ignored: pages are always 1000 rows
+    max_pages=10,                               # default; bounds the loop
 )
-# -> list[KalshiMarket], every open market of the series, each ticker once
+# -> list[KalshiMarket], every open market of the series, each ticker once.
+# A listing still going after max_pages raises ProviderError instead of
+# returning part of the answer: narrow it with event_ticker or raise max_pages.
 
 market = kalshi.get_market(markets[0].ticker)
 event = kalshi.get_event(markets[0].event_ticker)
@@ -1063,12 +1065,14 @@ strikes — and by default (`prefer="nearest"`) the card is about the open event
 that closes soonest, i.e. the next meeting, not a contract a year out that has
 traded more. Within the event it quotes the most-traded strike the market is
 still undecided on (3–97%). Pass `event_ticker="KXFED-27MAR"` for a specific
-meeting, or `prefer="volume"` for the single most-traded market of the whole
-series, whatever its date. Every open market is fetched page by page, so no
-strike of the chosen event is missing: the card's context carries the strikes
-around the quoted one, and `output.notes` the event's whole ladder (print the
-notes — `P(above the current upper bound)` at the next meeting is the hike
-probability, and it lives in the ladder, not in the headline number).
+meeting. `prefer="volume"` takes the single most-traded market instead — of
+the whole series, or of `event_ticker` when one is given — whatever its date
+and however pinned its price. Every open market is fetched page by page, so no
+strike of the chosen event is missing. The card quotes one strike; the event's
+ladder is in `output.notes` — every priced strike, or the 40 around the quoted
+one when an event lists more. Print the notes: `P(above the current upper
+bound)` at the next meeting is the hike probability, and it lives in the
+ladder, not in the headline number.
 
 Derived cards are pure functions in `digital_oracle.cards` over those series
 (each returns `None` when an input is empty): `curve_2s10s_card(spread)`,
