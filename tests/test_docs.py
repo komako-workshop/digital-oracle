@@ -980,15 +980,14 @@ class LogoTests(unittest.TestCase):
         for path in ("assets/logo.svg", "assets/logo-dark.svg"):
             self.assertNotIn("#07120D", read(path), "the bare mark is transparent")
 
-    def test_readmes_show_the_logo_for_both_github_themes(self) -> None:
+    def test_banner_svg_is_valid_and_readmes_show_it(self) -> None:
+        banner = ET.fromstring(read("assets/banner.svg"))
+        self.assertEqual(banner.attrib.get("viewBox"), "0 0 1200 320")
         for doc in ("README.md", "README.zh-CN.md"):
             head = "\n".join(read(doc).splitlines()[:12])
             with self.subTest(doc=doc):
-                self.assertIn('<source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">', head)
-                self.assertIn('<source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">', head)
-                # The fallback has its own dark tile, so it reads on any background.
-                self.assertRegex(head, r'<img src="assets/logo-badge\.svg"[^>]* alt="[^"]+">')
-                self.assertLess(head.index("<picture>"), head.index("# Digital Oracle"), "logo above the title")
+                self.assertRegex(head, r'<img src="assets/banner\.svg"[^>]* alt="[^"]+">')
+                self.assertLess(head.index("assets/banner.svg"), head.index("Tests (CI)"), "banner above badges")
 
 
 class LinkTests(unittest.TestCase):
