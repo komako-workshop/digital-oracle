@@ -432,6 +432,21 @@ def build_checks() -> list[Check]:
         top = priced[0]
         return f"{len(markets)} markets; {top.ticker} yes={top.yes_probability:.2f}"
 
+    def kalshi_all() -> str:
+        markets = KalshiProvider().list_all_markets(KalshiMarketQuery(series_ticker="KXFED", limit=1000))
+        need(markets, "KXFED series returned no open markets")
+        need(len({m.ticker for m in markets}) == len(markets), "pagination returned a market twice")
+        closes: dict[str, str] = {}
+        for m in markets:
+            if m.close_time:
+                closes[m.event_ticker] = min(m.close_time, closes.get(m.event_ticker, m.close_time))
+        need(closes, "no market carries a close_time (the nearest meeting cannot be found)")
+        nearest = min(closes, key=lambda event: closes[event])
+        priced = [m for m in markets if m.event_ticker == nearest and m.yes_probability is not None]
+        need(priced, f"nearest event {nearest} has no priced strike")
+        return (f"{len(markets)} markets in {len(closes)} events; nearest {nearest} "
+                f"closes {closes[nearest][:10]}, {len(priced)} priced strikes")
+
     def kalshi_market() -> str:
         ticker = need_from(state, "kalshi_ticker", "list_markets", "no ticker from list_markets")
         market = KalshiProvider().get_market(ticker)
@@ -460,6 +475,7 @@ def build_checks() -> list[Check]:
 
     add("kalshi", "list_series", kalshi_series)
     add("kalshi", "list_markets", kalshi_list)
+    add("kalshi", "list_all_markets", kalshi_all)
     add("kalshi", "get_market", kalshi_market)
     add("kalshi", "get_event", kalshi_event)
     add("kalshi", "get_order_book", kalshi_book)
@@ -623,7 +639,12 @@ def build_checks() -> list[Check]:
         chain = YFinanceProvider().get_chain(OptionsChainQuery(ticker="SPY", expiration=expiry))
         need(chain.calls and chain.puts, "chain has no contracts")
         need(chain.underlying_price, "underlying price missing")
-        return f"SPY {chain.expiration}: {len(chain.calls)}C/{len(chain.puts)}P, ATM IV {chain.atm_iv}"
+        # An unquoted chain (before the US open) is a healthy source with
+        # nothing to price yet: still a pass, and the detail says so.
+        atm = f"ATM IV {chain.atm_iv:.1%}" if chain.atm_iv is not None else (
+            f"ATM IV n/a: {chain.quote_warning or 'no ATM implied volatility'}"
+        )
+        return f"SPY {chain.expiration}: {len(chain.calls)}C/{len(chain.puts)}P, {atm}"
 
     add("yfinance", "get_expirations", yf_expirations)
     add("yfinance", "get_chain", yf_chain)

@@ -100,7 +100,8 @@ class _YFinancePriceFetcher:
         except ImportError:
             raise ImportError(
                 "yfinance is required for YahooPriceProvider but is not installed.\n"
-                "Install it with:  uv pip install --target .deps yfinance\n"
+                "Run the script with:  uv run --no-project --with yfinance python3 <script.py>\n"
+                "(or install it: pip install yfinance).\n"
             )
 
     def fetch_history(

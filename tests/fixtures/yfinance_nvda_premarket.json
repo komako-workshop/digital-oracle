@@ -1,0 +1,130 @@
+{
+  "_comment": "Real Yahoo payload for NVDA, expiry 2026-12-24, captured 2026-12-10 12:47 UTC (07:47 ET, before the US open) with yfinance 1.8.0; strikes around the money only. The ATM put (135) and the 130 put arrive with bid 0 / ask 0 and a solver-floor impliedVolatility.",
+  "ticker": "NVDA",
+  "expiration": "2026-12-24",
+  "underlying": 132.82,
+  "calls": [
+    {
+      "contractSymbol": "NVDA261224C00125000",
+      "strike": 125.0,
+      "lastPrice": 12.8,
+      "bid": 8.6,
+      "ask": 17.0,
+      "volume": 56.0,
+      "openInterest": 412,
+      "impliedVolatility": 0.7983418603515625,
+      "inTheMoney": true,
+      "lastTradeDate": "2026-12-09T20:59:05+00:00"
+    },
+    {
+      "contractSymbol": "NVDA261224C00130000",
+      "strike": 130.0,
+      "lastPrice": 10.0,
+      "bid": 0.0,
+      "ask": 12.0,
+      "volume": 679.0,
+      "openInterest": 3402,
+      "impliedVolatility": 0.9924317163085938,
+      "inTheMoney": true,
+      "lastTradeDate": "2026-12-09T20:59:51+00:00"
+    },
+    {
+      "contractSymbol": "NVDA261224C00135000",
+      "strike": 135.0,
+      "lastPrice": 7.4,
+      "bid": 3.85,
+      "ask": 8.25,
+      "volume": 1130.0,
+      "openInterest": 1987,
+      "impliedVolatility": 0.6547886083984377,
+      "inTheMoney": false,
+      "lastTradeDate": "2026-12-09T20:59:50+00:00"
+    },
+    {
+      "contractSymbol": "NVDA261224C00140000",
+      "strike": 140.0,
+      "lastPrice": 5.35,
+      "bid": 3.0,
+      "ask": 5.25,
+      "volume": 1809.0,
+      "openInterest": 8435,
+      "impliedVolatility": 0.6486851538085938,
+      "inTheMoney": false,
+      "lastTradeDate": "2026-12-09T21:00:00+00:00"
+    },
+    {
+      "contractSymbol": "NVDA261224C00160000",
+      "strike": 160.0,
+      "lastPrice": 1.24,
+      "bid": 0.0,
+      "ask": 0.0,
+      "volume": 1.0,
+      "openInterest": 8735,
+      "impliedVolatility": 0.2500075,
+      "inTheMoney": false,
+      "lastTradeDate": "2026-12-09T20:59:52+00:00"
+    }
+  ],
+  "puts": [
+    {
+      "contractSymbol": "NVDA261224P00090000",
+      "strike": 90.0,
+      "lastPrice": 0.35,
+      "bid": 0.0,
+      "ask": 0.0,
+      "volume": 682.0,
+      "openInterest": 1470,
+      "impliedVolatility": 0.500005,
+      "inTheMoney": false,
+      "lastTradeDate": "2026-12-09T20:59:12+00:00"
+    },
+    {
+      "contractSymbol": "NVDA261224P00125000",
+      "strike": 125.0,
+      "lastPrice": 5.7,
+      "bid": 0.69,
+      "ask": 9.2,
+      "volume": 564.0,
+      "openInterest": 4645,
+      "impliedVolatility": 0.7946797875976561,
+      "inTheMoney": false,
+      "lastTradeDate": "2026-12-09T20:51:39+00:00"
+    },
+    {
+      "contractSymbol": "NVDA261224P00130000",
+      "strike": 130.0,
+      "lastPrice": 6.72,
+      "bid": 0.0,
+      "ask": 0.0,
+      "volume": 1515.0,
+      "openInterest": 6037,
+      "impliedVolatility": 0.0312596875,
+      "inTheMoney": false,
+      "lastTradeDate": "2026-12-09T20:59:50+00:00"
+    },
+    {
+      "contractSymbol": "NVDA261224P00135000",
+      "strike": 135.0,
+      "lastPrice": 9.14,
+      "bid": 0.0,
+      "ask": 0.0,
+      "volume": 211.0,
+      "openInterest": 3330,
+      "impliedVolatility": 1.0000000000000003e-05,
+      "inTheMoney": true,
+      "lastTradeDate": "2026-12-09T20:59:50+00:00"
+    },
+    {
+      "contractSymbol": "NVDA261224P00140000",
+      "strike": 140.0,
+      "lastPrice": 13.68,
+      "bid": 8.05,
+      "ask": 16.4,
+      "volume": 2323.0,
+      "openInterest": 6191,
+      "impliedVolatility": 0.7382838671874999,
+      "inTheMoney": true,
+      "lastTradeDate": "2026-12-09T20:54:38+00:00"
+    }
+  ]
+}

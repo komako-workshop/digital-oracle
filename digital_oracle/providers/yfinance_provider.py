@@ -92,6 +92,27 @@ def black_scholes_greeks(
 
 
 # ---------------------------------------------------------------------------
+# Unquoted chains
+# ---------------------------------------------------------------------------
+
+#: ``OptionsChain.quote_warning`` when no contract in the chain has a quote.
+#: Before the US open (and overnight) Yahoo serves every contract with bid 0 /
+#: ask 0 and an "implied volatility" that is only its solver's floor.
+UNQUOTED_CHAIN_WARNING = (
+    "Options chain has zero bid/ask quotes (pre-market or illiquid); "
+    "retry during regular US market hours"
+)
+
+#: Yahoo reports 1e-05 when it could not solve for an implied volatility. No
+#: listed option trades at a hundredth of a percent of volatility.
+MIN_PLAUSIBLE_IV = 1e-4
+
+
+def _is_positive(value: float | None) -> bool:
+    return value is not None and value > 0.0
+
+
+# ---------------------------------------------------------------------------
 # Data models
 # ---------------------------------------------------------------------------
 
@@ -123,6 +144,22 @@ class OptionContract:
     implied_volatility: float | None = None
     in_the_money: bool | None = None
     greeks: OptionGreeks | None = None
+
+    @property
+    def is_quoted(self) -> bool:
+        """Somebody is bidding or offering: bid or ask is above zero.
+
+        Yahoo sends bid 0 / ask 0 for a contract with no live quote. Such a
+        contract still has a last trade, volume and open interest, but no
+        price to derive a volatility from: ``mid``, ``implied_volatility`` and
+        ``greeks`` are ``None`` on it.
+        """
+        return _is_positive(self.bid) or _is_positive(self.ask)
+
+    @property
+    def has_two_sided_quote(self) -> bool:
+        """Both a bid and an ask above zero — what an at-the-money contract always has in a live market."""
+        return _is_positive(self.bid) and _is_positive(self.ask)
 
 
 @dataclass(frozen=True)
@@ -174,8 +211,49 @@ class OptionsChain:
         return next((p for p in self.puts if p.strike == strike), None)
 
     @property
+    def atm_quoted(self) -> bool:
+        """Whether the ATM contracts carry a two-sided quote (bid and ask above zero).
+
+        ``False`` before the US open and overnight, when Yahoo zeroes the
+        quotes, and for a chain too illiquid to be quoted at the money. Then
+        ``atm_iv`` and ``implied_move()`` are ``None`` and ``quote_warning``
+        says why.
+        """
+        legs = [leg for leg in (self.atm_call, self.atm_put) if leg is not None]
+        return bool(legs) and all(leg.has_two_sided_quote for leg in legs)
+
+    @property
+    def quote_warning(self) -> str | None:
+        """Why ``atm_iv`` / ``implied_move()`` are unavailable; ``None`` when the ATM is quoted.
+
+        Report the warning instead of a number: an IV or an expected move read
+        off an unquoted chain is an artefact, not a market price.
+        """
+        contracts = (*self.calls, *self.puts)
+        if not contracts:
+            return None
+        if not any(contract.is_quoted for contract in contracts):
+            return UNQUOTED_CHAIN_WARNING
+        if self.atm_strike is None or self.atm_quoted:
+            return None
+        legs = ", ".join(
+            f"{name} bid {leg.bid if leg.bid is not None else 'n/a'} / ask {leg.ask if leg.ask is not None else 'n/a'}"
+            for name, leg in (("call", self.atm_call), ("put", self.atm_put))
+            if leg is not None
+        )
+        return (
+            f"ATM strike {self.atm_strike:g} has no two-sided bid/ask quote ({legs}; "
+            "pre-market or illiquid); retry during regular US market hours"
+        )
+
+    @property
     def atm_iv(self) -> float | None:
-        """ATM implied volatility (average of ATM call and put IV)."""
+        """ATM implied volatility (average of ATM call and put IV).
+
+        ``None`` when an ATM contract has no two-sided quote: see ``quote_warning``.
+        """
+        if not self.atm_quoted:
+            return None
         ivs = [
             c.implied_volatility
             for c in [self.atm_call, self.atm_put]
@@ -188,17 +266,17 @@ class OptionsChain:
     def implied_move(self) -> float | None:
         """ATM straddle implied move as a fraction of the underlying.
 
-        Multiply by 100 to get a percentage.
+        Multiply by 100 to get a percentage. Priced off the bid/ask midpoints
+        of the ATM call and put; ``None`` when either has no two-sided quote
+        (see ``quote_warning``) — a straddle of zeroes is not a 0% expected move.
         """
         call = self.atm_call
         put = self.atm_put
         if call is None or put is None or self.underlying_price is None:
             return None
-        call_mid = call.mid if call.mid is not None else call.last_price
-        put_mid = put.mid if put.mid is not None else put.last_price
-        if call_mid is None or put_mid is None or self.underlying_price <= 0:
+        if not self.atm_quoted or call.mid is None or put.mid is None or self.underlying_price <= 0:
             return None
-        return (call_mid + put_mid) / self.underlying_price
+        return (call.mid + put.mid) / self.underlying_price
 
     @property
     def put_call_volume_ratio(self) -> float | None:
@@ -309,8 +387,8 @@ class _YFinanceFetcher:
         except ImportError:
             raise ImportError(
                 "yfinance is required for options chain analysis but is not installed.\n"
-                "Install it with:  uv pip install --target .deps yfinance\n"
-                "See README for details."
+                "Run the script with:  uv run --no-project --with yfinance python3 <script.py>\n"
+                "(or install it: pip install yfinance). See README for details."
             )
 
         self._yf = yfinance
@@ -458,11 +536,19 @@ class YFinanceProvider(SignalProvider):
 
             bid = _coerce_float(row.get("bid"))
             ask = _coerce_float(row.get("ask"))
+            # Yahoo sends bid 0 / ask 0 for a contract nobody is quoting (the
+            # whole chain before the US open). Zero is not a price there.
+            quoted = _is_positive(bid) or _is_positive(ask)
             mid = None
-            if bid is not None and ask is not None:
+            if quoted and bid is not None and ask is not None:
                 mid = (bid + ask) / 2.0
 
+            # Without a quote Yahoo's impliedVolatility is its solver's
+            # starting bracket (0.0078, 0.0313, 0.125, …) or the 1e-05 floor:
+            # a number, but not a volatility. Greeks built on it would be as empty.
             iv = _coerce_float(row.get("impliedVolatility"))
+            if iv is not None and (not quoted or iv < MIN_PLAUSIBLE_IV):
+                iv = None
 
             # Compute Greeks when possible
             greeks = None

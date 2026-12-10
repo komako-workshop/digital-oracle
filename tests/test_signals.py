@@ -600,14 +600,38 @@ class FakePolymarket:
 
 
 def kalshi_market(ticker: str, bid: float | None, ask: float | None, volume: float | None, *,
-                  last: float | None = None, title: str = "Fed funds upper bound above 3.50%?") -> KalshiMarket:
+                  last: float | None = None, title: str = "Fed funds upper bound above 3.50%?",
+                  event: str = "KXFED-27JAN", close: str | None = None, strike: float | None = None,
+                  sub: str = "") -> KalshiMarket:
     return KalshiMarket(
-        ticker=ticker, event_ticker="KXFED-27JAN", status="active", market_type="binary", title=title,
-        subtitle="", yes_sub_title="", no_sub_title="", yes_bid=bid, yes_ask=ask, no_bid=None, no_ask=None,
+        ticker=ticker, event_ticker=event, status="active", market_type="binary", title=title,
+        subtitle="", yes_sub_title=sub, no_sub_title="", yes_bid=bid, yes_ask=ask, no_bid=None, no_ask=None,
         last_price=last, volume=volume, volume_24h=None, open_interest=None, liquidity=None,
-        strike_type=None, floor_strike=None, open_time=None, close_time=None, expiration_time=None,
+        strike_type=None, floor_strike=strike, open_time=None, close_time=close, expiration_time=None,
         rules_primary=None, rules_secondary=None,
     )
+
+
+def fed_meeting(event: str, close: str, strikes: dict[float, tuple[float, float]]) -> list[KalshiMarket]:
+    """One FOMC meeting: ``{strike: (yes probability, volume)}`` → its ladder of "Above X%" markets."""
+    return [
+        kalshi_market(f"{event}-T{strike:.2f}", probability - 0.01, probability + 0.01, volume, event=event,
+                      close=close, strike=strike, sub=f"Above {strike:.2f}%",
+                      title=f"Fed funds upper bound above {strike:.2f}% after the {event[-5:]} meeting?")
+        for strike, (probability, volume) in strikes.items()
+    ]
+
+
+def fed_series() -> list[KalshiMarket]:
+    """Three meetings in the order Kalshi lists them: farthest first, the most volume a year out."""
+    return [
+        *fed_meeting("KXFED-27DEC", "2027-12-08T18:55:00Z", {3.00: (0.80, 400_000.0), 3.50: (0.45, 900_000.0)}),
+        *fed_meeting("KXFED-27MAR", "2027-03-17T17:55:00Z", {4.00: (0.90, 30_000.0), 4.25: (0.55, 60_000.0)}),
+        *fed_meeting("KXFED-27JAN", "2027-01-27T18:55:00Z", {
+            3.75: (0.985, 50_000.0), 4.00: (0.98, 70_000.0), 4.25: (0.70, 9_000.0), 4.50: (0.04, 300.0),
+            4.75: (0.015, 100.0),
+        }),
+    ]
 
 
 class FakeKalshi:
@@ -621,9 +645,10 @@ class FakeKalshi:
         self.queries: list = []
         self.candle_calls: list[tuple[str, str]] = []
 
-    def list_markets(self, query) -> list[KalshiMarket]:
+    def list_all_markets(self, query) -> list[KalshiMarket]:
         self.queries.append(query)
-        return self.markets
+        return [market for market in self.markets
+                if query.event_ticker is None or market.event_ticker == query.event_ticker]
 
     def get_candlesticks(self, ticker: str, *, series_ticker: str) -> KalshiPriceHistory:
         self.candle_calls.append((ticker, series_ticker))
@@ -1748,7 +1773,7 @@ class KalshiSignalTests(unittest.TestCase):
         output = signals.kalshi_signal("KXFED", label="Kalshi Fed funds")(offline_sources(kalshi=kalshi))
         card = only_card(output)
         query = kalshi.queries[0]
-        self.assertEqual((query.series_ticker, query.limit), ("KXFED", 100))
+        self.assertEqual((query.series_ticker, query.event_ticker, query.limit), ("KXFED", None, 1000))
         self.assertEqual(kalshi.candle_calls, [("KXFED-27JAN-T3.50", "KXFED")])
         self.assertEqual(card.id, "kalshi_kxfed-27jan-t3.50")
         self.assertEqual(card.source, "Kalshi")
@@ -1758,7 +1783,8 @@ class KalshiSignalTests(unittest.TestCase):
         self.assertEqual(card.as_of, YESTERDAY)
         self.assertEqual(card.direction, FALLING)
         self.assertTrue(card.context.startswith("KXFED-27JAN-T3.50; volume 25,000 contracts;"))
-        self.assertEqual(output.notes, [])
+        self.assertEqual(len(output.notes), 1)  # the event's ladder; no history failure
+        self.assertTrue(output.notes[0].startswith("Kalshi KXFED-27JAN, yes probability of all 2 priced strikes:"))
 
     def test_changes_are_in_percentage_points(self) -> None:
         card = only_card(signals.kalshi_signal("KXFED", label="Fed")(offline_sources()))
@@ -1771,13 +1797,17 @@ class KalshiSignalTests(unittest.TestCase):
         self.assertAlmostEqual(card.latest, 62.0)
         self.assertEqual(card.direction, UNKNOWN)
         self.assertEqual(card.as_of, TODAY.isoformat())
-        self.assertEqual(output.notes, ["Kalshi history unavailable for KXFED-27JAN-T3.50: Boom"])
+        self.assertEqual(output.notes[-1], "Kalshi history unavailable for KXFED-27JAN-T3.50: Boom")
 
     def test_last_trade_is_used_when_the_book_is_empty(self) -> None:
         kalshi = FakeKalshi([kalshi_market("KXFED-X", 0.0, 1.0, 10.0, last=0.41, title="")])
-        card = only_card(signals.kalshi_signal("KXFED", label="Fed")(offline_sources(kalshi=kalshi)))
+        output = signals.kalshi_signal("KXFED", label="Fed")(offline_sources(kalshi=kalshi))
+        card = only_card(output)
         self.assertAlmostEqual(card.latest, 41.0)
         self.assertEqual(card.title, "Fed: KXFED-X")
+        self.assertEqual(output.notes, [])  # one strike is not a ladder
+        self.assertNotIn("ladder", card.context)
+        self.assertNotIn("closes", card.context)
 
     def test_no_priced_market_raises(self) -> None:
         for markets in ([], [kalshi_market("KXFED-X", 0.0, 1.0, 10.0)]):
@@ -1785,6 +1815,215 @@ class KalshiSignalTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as caught:
                     signals.kalshi_signal("KXFED", label="Fed")(offline_sources(kalshi=FakeKalshi(markets)))
                 self.assertIn("KXFED", str(caught.exception))
+
+
+class KalshiNearestEventTests(unittest.TestCase):
+    """A multi-meeting series must answer about the next meeting, not the busiest one a year out."""
+
+    def run_signal(self, markets: list[KalshiMarket] | None = None, **options) -> tuple[SignalOutput, FakeKalshi]:
+        kalshi = FakeKalshi(fed_series() if markets is None else markets)
+        output = signals.kalshi_signal("KXFED", label="Fed", **options)(offline_sources(kalshi=kalshi))
+        return output, kalshi
+
+    def test_default_is_the_nearest_meeting_not_the_most_traded_contract(self) -> None:
+        output, kalshi = self.run_signal()
+        card = only_card(output)
+        self.assertEqual(card.id, "kalshi_kxfed-27jan-t4.25")
+        self.assertAlmostEqual(card.latest, 70.0)
+        self.assertEqual(kalshi.candle_calls, [("KXFED-27JAN-T4.25", "KXFED")])
+        self.assertIn("closes 2027-01-27", card.context)
+        self.assertIn("most-traded undecided strike of nearest open event KXFED-27JAN", card.context)
+        # December 2027 holds a hundred times the volume and is listed first: still not the answer.
+        self.assertNotIn("27DEC", card.id + card.context + " ".join(output.notes))
+
+    def test_pinned_strikes_do_not_win_on_volume(self) -> None:
+        card = only_card(self.run_signal()[0])
+        # 3.75% and 4.00% traded far more than 4.25%, but at 98% they carry no information.
+        self.assertEqual(card.id, "kalshi_kxfed-27jan-t4.25")
+
+    def test_all_pinned_event_falls_back_to_the_most_traded_strike(self) -> None:
+        markets = fed_meeting("KXFED-27JAN", "2027-01-27T18:55:00Z", {4.00: (0.985, 70_000.0), 4.50: (0.015, 300.0)})
+        card = only_card(self.run_signal(markets)[0])
+        self.assertEqual(card.id, "kalshi_kxfed-27jan-t4.00")
+        self.assertIn("most-traded strike of nearest open event KXFED-27JAN", card.context)
+        self.assertNotIn("undecided", card.context)
+
+    def test_card_context_carries_the_strikes_around_the_quoted_one(self) -> None:
+        card = only_card(self.run_signal()[0])
+        self.assertIn(
+            "ladder: Above 3.75% 98.5%, Above 4.00% 98%, Above 4.25% 70%, Above 4.50% 4%, Above 4.75% 1.5%",
+            card.context,
+        )
+
+    def test_notes_carry_the_full_ladder_of_the_meeting(self) -> None:
+        output, _ = self.run_signal()
+        self.assertEqual(output.notes, [
+            "Kalshi KXFED-27JAN (closes 2027-01-27), yes probability of all 5 priced strikes: "
+            "Above 3.75% 98.5%, Above 4.00% 98%, Above 4.25% 70%, Above 4.50% 4%, Above 4.75% 1.5%."
+        ])
+
+    def test_long_ladder_is_windowed_on_the_card_and_complete_in_the_notes(self) -> None:
+        strikes = {index * 0.25: (0.99, 1_000.0) for index in range(17)}        # 0.00% .. 4.00%
+        strikes.update({4.25: (0.70, 9_000.0), 4.50: (0.04, 300.0)})
+        strikes.update({4.75 + index * 0.25: (0.01, 100.0) for index in range(6)})  # 4.75% .. 6.00%
+        output, _ = self.run_signal(fed_meeting("KXFED-27JAN", "2027-01-27T18:55:00Z", strikes))
+        card = only_card(output)
+        self.assertIn("ladder: Above 4.00% 99%, Above 4.25% 70%, Above 4.50% 4%, Above 4.75% 1%;", card.context)
+        self.assertIn("all 25 priced strikes: Above 0.00% 99%,", output.notes[0])
+        self.assertTrue(output.notes[0].endswith("Above 6.00% 1%."))
+        self.assertLessEqual(len(card.summary_line), MAX_SUMMARY_CHARS)
+
+    def test_wide_undecided_range_is_capped_around_the_quoted_strike(self) -> None:
+        strikes = {3.00 + index * 0.25: (0.90 - index * 0.08, 1_000.0 + (5_000.0 if index == 5 else 0.0))
+                   for index in range(11)}
+        card = only_card(self.run_signal(fed_meeting("KXFED-27JAN", "2027-01-27T18:55:00Z", strikes))[0])
+        self.assertEqual(card.id, "kalshi_kxfed-27jan-t4.25")
+        ladder = card.context.split("ladder: ")[1].split(";")[0].split(", ")
+        self.assertEqual(len(ladder), 6)
+        self.assertIn("Above 4.25% 50%", ladder)
+
+    def test_very_long_ladder_keeps_only_the_live_strikes_in_the_notes(self) -> None:
+        """A daily range event lists ~190 strikes, nearly all pinned: the note names the ones that are not."""
+        strikes = {float(index): (0.99, 10.0) for index in range(100)}
+        strikes.update({100.0: (0.60, 500.0), 101.0: (0.30, 400.0)})
+        strikes.update({float(index): (0.01, 10.0) for index in range(102, 190)})
+        output, _ = self.run_signal(fed_meeting("KXBTC-26DEC10", "2026-12-10T17:00:00Z", strikes))
+        self.assertEqual(only_card(output).id, "kalshi_kxbtc-26dec10-t100.00")
+        self.assertEqual(output.notes, [
+            "Kalshi KXBTC-26DEC10 (closes 2026-12-10), yes probability of 4 of 190 priced strikes around the "
+            "quoted one: Above 99.00% 99%, Above 100.00% 60%, Above 101.00% 30%, Above 102.00% 1%."
+        ])
+
+    def test_note_never_lists_more_than_forty_strikes(self) -> None:
+        strikes = {float(index): (0.50, 10.0 + (500.0 if index == 30 else 0.0)) for index in range(90)}
+        output, _ = self.run_signal(fed_meeting("KXBTC-26DEC10", "2026-12-10T17:00:00Z", strikes))
+        note = output.notes[0]
+        self.assertIn("yes probability of 40 of 90 priced strikes around the quoted one:", note)
+        self.assertEqual(note.count("Above "), 40)
+        self.assertIn("Above 30.00% 50%", note)
+        self.assertIn("Above 10.00% 50%", note)   # twenty below the quoted strike
+        self.assertNotIn("Above 9.00% 50%", note)
+        self.assertNotIn("Above 50.00% 50%", note)
+
+    def test_explicit_event_ticker(self) -> None:
+        output, kalshi = self.run_signal(event_ticker="KXFED-27MAR")
+        card = only_card(output)
+        self.assertEqual(kalshi.queries[0].event_ticker, "KXFED-27MAR")
+        self.assertEqual(kalshi.queries[0].series_ticker, "KXFED")
+        self.assertEqual(card.id, "kalshi_kxfed-27mar-t4.25")
+        self.assertAlmostEqual(card.latest, 55.0)
+        self.assertIn("most-traded undecided strike of event KXFED-27MAR", card.context)
+        self.assertIn("Kalshi KXFED-27MAR (closes 2027-03-17)", output.notes[0])
+
+    def test_unknown_event_ticker_raises_and_names_it(self) -> None:
+        with self.assertRaises(RuntimeError) as caught:
+            self.run_signal(event_ticker="KXFED-26DEC")
+        self.assertEqual(str(caught.exception), "event KXFED-26DEC of Kalshi series KXFED has no priced open market")
+
+    def test_prefer_volume_keeps_the_old_behaviour(self) -> None:
+        output, _ = self.run_signal(prefer="volume")
+        card = only_card(output)
+        self.assertEqual(card.id, "kalshi_kxfed-27dec-t3.50")
+        self.assertIn("most-traded strike of the series", card.context)
+        self.assertIn("Kalshi KXFED-27DEC (closes 2027-12-08)", output.notes[0])
+
+    def test_quoted_strike_is_always_on_its_own_ladder(self) -> None:
+        """prefer="volume" can quote a pinned strike far from where the event is undecided."""
+        strikes = {float(index): (0.99, 10.0) for index in range(10)}
+        strikes[0.0] = (0.99, 900_000.0)                                    # most traded, pinned
+        strikes.update({float(index): (0.50, 20.0) for index in range(10, 22)})
+        output, _ = self.run_signal(fed_meeting("KXFED-27DEC", "2027-12-08T18:55:00Z", strikes), prefer="volume")
+        card = only_card(output)
+        self.assertEqual(card.id, "kalshi_kxfed-27dec-t0.00")
+        ladder = card.context.split("ladder: ")[1].split(";")[0].split(", ")
+        self.assertEqual(len(ladder), 6)
+        self.assertEqual(ladder[0], "Above 0.00% 99%")
+        self.assertIn("all 22 priced strikes", output.notes[0])
+
+    def test_unknown_preference_is_rejected_up_front(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            signals.kalshi_signal("KXFED", label="Fed", prefer="farthest")
+        self.assertIn("'nearest'", str(caught.exception))
+        self.assertIn("'farthest'", str(caught.exception))
+
+    def test_event_nobody_has_traded_is_passed_over(self) -> None:
+        untraded = fed_meeting("KXFED-27JAN", "2027-01-27T18:55:00Z", {4.25: (0.50, 0.0)})
+        traded = fed_meeting("KXFED-27MAR", "2027-03-17T17:55:00Z", {4.25: (0.55, 60_000.0)})
+        self.assertEqual(only_card(self.run_signal(untraded + traded)[0]).id, "kalshi_kxfed-27mar-t4.25")
+        # With nothing traded anywhere the nearest event is still the answer.
+        self.assertEqual(only_card(self.run_signal(untraded)[0]).id, "kalshi_kxfed-27jan-t4.25")
+
+    def test_event_with_no_priced_strike_is_passed_over(self) -> None:
+        hollow = [kalshi_market("KXFED-27JAN-T4.25", 0.0, 1.0, 500.0, event="KXFED-27JAN",
+                                close="2027-01-27T18:55:00Z", strike=4.25)]
+        later = fed_meeting("KXFED-27MAR", "2027-03-17T17:55:00Z", {4.25: (0.55, 60_000.0)})
+        self.assertEqual(only_card(self.run_signal(hollow + later)[0]).id, "kalshi_kxfed-27mar-t4.25")
+
+    def test_events_without_a_close_time_go_last(self) -> None:
+        undated = [kalshi_market("KXFED-X-T1", 0.40, 0.44, 99_000.0, event="KXFED-X")]
+        dated = fed_meeting("KXFED-27MAR", "2027-03-17T17:55:00Z", {4.25: (0.55, 60_000.0)})
+        self.assertEqual(only_card(self.run_signal(undated + dated)[0]).id, "kalshi_kxfed-27mar-t4.25")
+
+    def test_expiration_time_stands_in_for_a_missing_close_time(self) -> None:
+        early = kalshi_market("KXFED-A-T1", 0.40, 0.44, 10.0, event="KXFED-A")
+        early.expiration_time = "2027-01-05T00:00:00Z"
+        later = fed_meeting("KXFED-27MAR", "2027-03-17T17:55:00Z", {4.25: (0.55, 60_000.0)})
+        card = only_card(self.run_signal(later + [early])[0])
+        self.assertEqual(card.id, "kalshi_kxfed-a-t1")
+        self.assertIn("closes 2027-01-05", card.context)
+
+    def test_named_outcomes_are_listed_most_likely_first(self) -> None:
+        outcomes = [
+            kalshi_market("KXPRES-28-A", 0.20, 0.24, 500.0, event="KXPRES-28", sub="Alice", close="2028-11-07T00:00:00Z"),
+            kalshi_market("KXPRES-28-B", 0.50, 0.54, 900.0, event="KXPRES-28", sub="Bob", close="2028-11-07T00:00:00Z"),
+            kalshi_market("KXPRES-28-C", 0.0, 1.0, 10.0, event="KXPRES-28", last=0.05, close="2028-11-07T00:00:00Z"),
+        ]
+        output, _ = self.run_signal(outcomes)
+        self.assertEqual(only_card(output).id, "kalshi_kxpres-28-b")
+        self.assertIn("Bob 52%, Alice 22%, KXPRES-28-C 5%", output.notes[0])
+
+
+class KalshiSignalPaginationTests(unittest.TestCase):
+    """End to end through the real provider: a 100-row first page must not hide the next meeting."""
+
+    def test_nearest_meeting_is_found_beyond_the_first_page(self) -> None:
+        from digital_oracle.providers.kalshi import KalshiProvider
+
+        far = [  # 100 rows of far-dated strikes fill the first page, exactly as on the live API
+            {"ticker": f"KXFED-27DEC-T{index / 100:.2f}", "event_ticker": "KXFED-27DEC", "status": "active",
+             "title": "far", "yes_bid_dollars": "0.4000", "yes_ask_dollars": "0.4200", "volume_fp": "900000.00",
+             "floor_strike": index / 100, "close_time": "2027-12-08T18:55:00Z"}
+            for index in range(100)
+        ]
+        near = [
+            {"ticker": f"KXFED-27JAN-T{strike:.2f}", "event_ticker": "KXFED-27JAN", "status": "active",
+             "title": f"Above {strike:.2f}% after the Jan 2027 meeting?", "yes_sub_title": f"Above {strike:.2f}%",
+             "yes_bid_dollars": f"{probability - 0.005:.4f}", "yes_ask_dollars": f"{probability + 0.005:.4f}",
+             "volume_fp": "9253.50", "floor_strike": strike, "close_time": "2027-01-27T18:55:00Z"}
+            for strike, probability in ((4.00, 0.98), (4.25, 0.695), (4.50, 0.035))
+        ]
+
+        class PagedClient:
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+
+            def get_json(self, url: str, *, params=None):
+                self.calls.append(dict(params or {}))
+                if url.endswith("/candlesticks"):
+                    return {"candlesticks": []}
+                if params.get("cursor") is None:
+                    return {"markets": far, "cursor": "page-2"}
+                return {"markets": near, "cursor": ""}
+
+        client = PagedClient()
+        output = signals.kalshi_signal("KXFED", label="Fed")(offline_sources(kalshi=KalshiProvider(http_client=client)))
+        card = only_card(output)
+        self.assertEqual(card.id, "kalshi_kxfed-27jan-t4.25")
+        self.assertAlmostEqual(card.latest, 69.5)
+        self.assertEqual([call.get("cursor") for call in client.calls[:2]], [None, "page-2"])
+        self.assertEqual(client.calls[0]["limit"], 1000)
+        self.assertEqual(client.calls[0]["series_ticker"], "KXFED")
+        self.assertIn("all 3 priced strikes: Above 4.00% 98%, Above 4.25% 69.5%, Above 4.50% 3.5%.", output.notes[0])
 
 
 # ── sentiment ────────────────────────────────────────────────────

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Protocol
 
 from digital_oracle.cache import TTLCache
@@ -79,6 +79,9 @@ def _text(raw: Mapping[str, Any], name: str) -> str | None:
 
 #: The series catalogue changes rarely and the full listing is ~20 MB.
 SERIES_TTL_SECONDS = 3600.0
+
+#: The largest ``limit`` the markets endpoint accepts (it answers HTTP 400 above it).
+MAX_PAGE_SIZE = 1000
 
 
 @dataclass(frozen=True)
@@ -385,7 +388,47 @@ class KalshiProvider(SignalProvider):
         return matches[: max(0, query.limit)]
 
     def list_markets(self, query: KalshiMarketQuery | None = None) -> list[KalshiMarket]:
+        """One page of markets: at most ``query.limit`` rows, in Kalshi's own order.
+
+        A series with several events (``KXFED`` lists every upcoming meeting)
+        does not fit one small page, and the page is not ordered by date — use
+        :meth:`list_all_markets` when the answer must be complete.
+        """
+        return self._markets_page(query or KalshiMarketQuery())[0]
+
+    def list_all_markets(
+        self,
+        query: KalshiMarketQuery | None = None,
+        *,
+        max_pages: int = 10,
+    ) -> list[KalshiMarket]:
+        """Every market matching ``query``, following the cursor page by page.
+
+        ``query.limit`` is the page size (up to :data:`MAX_PAGE_SIZE`) and
+        ``query.cursor`` the page to start from. Stops at the last page, or
+        after ``max_pages`` requests — a bound, so a cursor that never ends
+        cannot loop forever. A market repeated across pages is returned once.
+        """
+        if max_pages < 1:
+            raise ValueError("max_pages must be at least 1")
         query = query or KalshiMarketQuery()
+        markets: list[KalshiMarket] = []
+        seen_tickers: set[str] = set()
+        seen_cursors: set[str] = set()
+        cursor = query.cursor
+        for _ in range(max_pages):
+            page, cursor = self._markets_page(replace(query, cursor=cursor))
+            for market in page:
+                if market.ticker not in seen_tickers:
+                    seen_tickers.add(market.ticker)
+                    markets.append(market)
+            if not page or not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+        return markets
+
+    def _markets_page(self, query: KalshiMarketQuery) -> tuple[list[KalshiMarket], str | None]:
+        """One page of markets and the cursor of the next (``None`` on the last page)."""
         payload = self.http_client.get_json(
             f"{KALSHI_API_URL}/markets",
             params={
@@ -404,7 +447,8 @@ class KalshiProvider(SignalProvider):
             if not isinstance(raw, Mapping):
                 raise ProviderParseError("expected Kalshi market rows to be objects")
             markets.append(self._parse_market(raw))
-        return markets
+        cursor = payload.get("cursor") if isinstance(payload, Mapping) else None
+        return markets, cursor if isinstance(cursor, str) and cursor else None
 
     def get_market(self, ticker: str) -> KalshiMarket:
         payload = self.http_client.get_json(f"{KALSHI_API_URL}/markets/{ticker}")

@@ -61,7 +61,7 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 
 </details>
 
-**前置依赖：** Python 3.10+。24 个数据源里有 22 个只用标准库，信号卡、主题快照和命令行也都只用标准库。`YahooPriceProvider` 的价格历史与 `YFinanceProvider` 的期权链需要一个额外的包，skill 会用 [`uv`](https://docs.astral.sh/uv/) 临时提供（`uv run --with yfinance …`），直接 `pip install yfinance` 也可以。
+**前置依赖：** Python 3.10+。24 个数据源里有 22 个只用标准库，信号卡、主题快照和命令行也都只用标准库。`YahooPriceProvider` 的价格历史与 `YFinanceProvider` 的期权链需要一个额外的包，skill 会用 [`uv`](https://docs.astral.sh/uv/) 临时提供（`uv run --no-project --with yfinance …`，`--no-project` 让 `uv` 不在 skill 目录里建 `.venv`），直接 `pip install yfinance` 也可以。
 
 不通过 Agent、只想要 Python 包和 `digital-oracle` 命令？见 [Python 包与命令行](#python-包与命令行)。
 
@@ -76,6 +76,14 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 - **[带时效检查的健康体检](#自己验证)。** 在线冒烟测试新增 `STALE` 状态（接口能通，但数据悄悄停更了）和 `UNREACHABLE` 状态（主机始终不响应）。CI 在 Python 3.10–3.13 上跑离线测试，另有每晚一次的在线体检并输出账单。
 
 v1.1 的所有接口照常可用、行为不变，依然不需要任何 API Key。
+
+### v1.2.1 修复
+
+在全新空环境里装上 skill、拿真实问题实测，抓出了三个问题：
+
+- **盘前不再产出假的期权数字。** 美股开盘前 Yahoo 给的期权报价是买 0 / 卖 0，v1.2.0 会据此算出 0.78% 的「平值 IV」和 0 的预期波幅。现在 `atm_iv` 与 `implied_move()` 返回 `None`，`chain.quote_warning` 说明原因；没有报价的合约不再带 IV 和 Greeks。
+- **`kalshi_signal("KXFED")` 回答的是最近一次议息会议。** 以前只读前 100 个合约、再挑成交量最大的那个，结果是一年后的会议。现在翻页读完整个系列，取最近一期未结束的会议，并给出该会议完整的档位阶梯；`event_ticker=` 可指定其他会议，`KalshiProvider.list_all_markets` 负责按游标翻页。
+- **`uv run --no-project --with yfinance`。** 不加 `--no-project` 时，`uv` 会在已安装的 skill 目录里建一个 `.venv`。
 
 ## 能回答什么问题？
 

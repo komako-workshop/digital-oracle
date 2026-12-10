@@ -133,6 +133,15 @@ markets = kalshi.list_markets(KalshiMarketQuery(series_ticker="KXFED", limit=20)
 
 # Other filters: event_ticker="KXFED-27APR", tickers=("…", "…"), status="open"
 
+# list_markets() is ONE page: `limit` rows (max 1000), in Kalshi's order, not by
+# date. KXFED lists ~25 strikes for each of ~9 meetings, so a small page cuts
+# the nearest meeting short. For a complete answer follow the cursor:
+everything = kalshi.list_all_markets(
+    KalshiMarketQuery(series_ticker="KXFED", limit=1000),   # limit = page size
+    max_pages=10,                                           # default; bounds the loop
+)
+# -> list[KalshiMarket], every open market of the series, each ticker once
+
 market = kalshi.get_market(markets[0].ticker)
 event = kalshi.get_event(markets[0].event_ticker)
 # event.title, event.category, event.markets, event.most_active_market()
@@ -203,7 +212,9 @@ US equity options chains with Black-Scholes Greeks. **Needs `yfinance`.**
 yf = YFinanceProvider()
 
 expirations = yf.get_expirations("SPY")
-# -> OptionsExpirations: .ticker, .expirations -> tuple["YYYY-MM-DD", ...]
+# -> OptionsExpirations, an object, NOT a list: index .expirations, not the result
+#    expirations.expirations -> ("2026-12-11", "2026-12-18", ...)  tuple[str], nearest first
+#    expirations.ticker      -> "SPY"
 
 chain = yf.get_chain(OptionsChainQuery(
     ticker="SPY",
@@ -217,11 +228,15 @@ chain = yf.get_chain(OptionsChainQuery(
 #   c.strike, c.bid, c.ask, c.mid, c.last_price, c.volume, c.open_interest
 #   c.implied_volatility, c.in_the_money
 #   c.greeks -> OptionGreeks(delta, gamma, theta, vega) | None
+#   c.is_quoted            bid or ask above zero; when False, mid / implied_volatility / greeks are None
+#   c.has_two_sided_quote  bid and ask both above zero
 
 chain.atm_strike              # strike nearest the underlying
 chain.atm_call, chain.atm_put
-chain.atm_iv                  # average of ATM call/put IV (0.22 = 22%)
-chain.implied_move()          # ATM straddle / underlying price
+chain.atm_iv                  # average of ATM call/put IV (0.22 = 22%); None when the ATM is unquoted
+chain.implied_move()          # ATM straddle (bid/ask midpoints) / underlying price; None when unquoted
+chain.atm_quoted              # False before the US open, when Yahoo sends bid 0 / ask 0
+chain.quote_warning           # None, or why atm_iv / implied_move() are None — print it
 chain.put_call_volume_ratio
 chain.put_call_oi_ratio
 chain.total_volume, chain.total_open_interest
@@ -238,7 +253,15 @@ g = black_scholes_greeks(S=150, K=145, T=0.1, r=0.045, sigma=0.25, option_type="
 - `implied_move()` is the consensus range into expiry.
 - `atm_iv` vs realised volatility from `YahooPriceProvider` tells you whether options are rich.
 - The nearest expiry is often today: no time value and `greeks` is `None`. Pick one 2–6 weeks out.
-- Outside market hours bid/ask can be 0 and IV unreliable.
+- Before the US open and overnight Yahoo serves contracts with bid 0 / ask 0 and
+  an `impliedVolatility` that is only its solver's bracket (0.78%, 3.1%, 12.5%…).
+  Those are not prices: an unquoted contract has `mid`, `implied_volatility` and
+  `greeks` set to `None`, and when an ATM leg lacks a two-sided quote `atm_iv`
+  and `implied_move()` are `None` too. `chain.quote_warning` then reads
+  `"Options chain has zero bid/ask quotes (pre-market or illiquid); retry during
+  regular US market hours"` (or names the ATM leg that is missing). Report
+  options as unavailable; never quote an IV or expected move from such a chain.
+  Volume, open interest, the put/call ratios and `max_pain()` stay valid.
 
 ## DeribitProvider
 
@@ -1022,7 +1045,7 @@ print(format_cards_for_prompt(deck + ([liquidity] if liquidity else [])))
 | `form4_signal(ticker, *, filings=10)` | Insider open-market net dollars over the last `filings` Form 4s | — |
 | `fear_greed_signal()` | CNN Fear & Greed index | — |
 | `polymarket_signal(query, *, label=None, max_markets=1)` | The most-traded open contract(s) matching `query`, with the 7d / 30d probability change | — |
-| `kalshi_signal(series_ticker, *, label)` | The most-traded open market of a Kalshi series | — |
+| `kalshi_signal(series_ticker, *, label, event_ticker=None, prefer="nearest")` | The most-traded undecided strike of the nearest open event of a Kalshi series, with the 7d / 30d probability change | — |
 | `hyperliquid_funding_signal(coins=("BTC", "ETH", "SOL"))` | Cross-venue average funding per coin (live, no trend) | — |
 | `hyperliquid_perp_signal(name, *, title=None)` | Mark price of one perpetual (`"BTC"`, `"NVDA"`, `"GOLD"`) | — |
 | `stablecoin_signal()` | Total USD stablecoin supply with net mint / burn | — |
@@ -1033,6 +1056,19 @@ print(format_cards_for_prompt(deck + ([liquidity] if liquidity else [])))
 `polymarket_signal` takes whatever the search ranks first among contracts the
 market is still undecided on, so read the card's title before quoting it: a
 loose query can return a neighbouring question.
+
+`kalshi_signal` reads one event of the series. A series holds one event per
+date — `KXFED` has every upcoming FOMC meeting, each a ladder of "above X%"
+strikes — and by default (`prefer="nearest"`) the card is about the open event
+that closes soonest, i.e. the next meeting, not a contract a year out that has
+traded more. Within the event it quotes the most-traded strike the market is
+still undecided on (3–97%). Pass `event_ticker="KXFED-27MAR"` for a specific
+meeting, or `prefer="volume"` for the single most-traded market of the whole
+series, whatever its date. Every open market is fetched page by page, so no
+strike of the chosen event is missing: the card's context carries the strikes
+around the quoted one, and `output.notes` the event's whole ladder (print the
+notes — `P(above the current upper bound)` at the next meeting is the hike
+probability, and it lives in the ladder, not in the headline number).
 
 Derived cards are pure functions in `digital_oracle.cards` over those series
 (each returns `None` when an input is empty): `curve_2s10s_card(spread)`,

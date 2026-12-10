@@ -1,6 +1,6 @@
 ---
 name: digital-oracle
-version: 1.2.0
+version: 1.2.1
 description: "Read what markets are paying for instead of what commentators are saying. Digital Oracle turns 24 zero-API-key live financial sources into dated, deterministic signal cards: Polymarket and Kalshi odds, fed funds futures, FRED credit spreads and breakevens, the Treasury curve and auctions, NY Fed liquidity, CBOE VIX term structure, CFTC positioning, FINRA short volume, SEC EDGAR insider trades, options chains, Hyperliquid funding, stablecoin flows, H100 GPU spot prices and China A-share fund flow. It then cross-checks where those markets disagree. Use it for any forecast, probability, pricing or positioning question: recession or Fed odds, war and election risk, 'is AI a bubble', 'should I buy gold / NVDA / BTC', single stocks (US, Hong Kong, China A-shares), sectors, crypto, commodities, FX and rates, or 'what is the market pricing for X', in any language."
 metadata: { "openclaw": { "emoji": "📈", "requires": { "bins": ["uv"] } } }
 ---
@@ -37,13 +37,13 @@ A higher tier beats a lower one, unless the higher one is stale or thin. Then sa
 ## Run it
 
 ```bash
-cd <skill-dir>                                  # the folder holding this SKILL.md; the package runs in place
-python3 fetch.py                                # 22 of 24 providers are pure standard library
-uv run --with yfinance python3 fetch.py         # adds YahooPriceProvider and YFinanceProvider (options chains)
-python3 -m digital_oracle smoke --only kalshi   # is a source alive from this network?
+cd <skill-dir>                                            # the folder holding this SKILL.md; the package runs in place
+python3 fetch.py                                          # 22 of 24 providers are pure standard library
+uv run --no-project --with yfinance python3 fetch.py      # adds YahooPriceProvider and YFinanceProvider (options chains)
+python3 -m digital_oracle smoke --only kalshi             # is a source alive from this network?
 ```
 
-All 24 providers are keyless. A script kept elsewhere needs `PYTHONPATH=<skill-dir>`; without `uv`, `pip install yfinance` works. Signatures and return fields: [references/providers.md](references/providers.md). Symbols: [references/symbols.md](references/symbols.md).
+All 24 providers are keyless. Keep `--no-project`: without it `uv` treats the skill folder as a project and builds a `.venv` inside it. A script kept elsewhere needs `PYTHONPATH=<skill-dir>`; without `uv`, `pip install yfinance` works. Signatures and return fields: [references/providers.md](references/providers.md). Symbols: [references/symbols.md](references/symbols.md).
 
 ## Signal cards: the default way to fetch
 
@@ -74,6 +74,9 @@ ratio = cards.copper_gold_card(series.get("yahoo:HG=F", ()), series.get("yahoo:G
 print(format_cards_for_prompt(deck + ([ratio] if ratio else [])))
 for label, error in result.errors.items():
     print(f"UNAVAILABLE {label}: {error}")  # report it; never fill it in
+for output in result.results.values():
+    for note in output.notes:
+        print(f"NOTE {note}")               # caveats, and detail a card cannot hold (a Kalshi strike ladder)
 ```
 
 **Factories:** `yahoo_signal()` · `fred_signal()` · `fed_path_signal()` · `nyfed_liquidity_signal()` · `tga_signal()` · `auction_signal()` · `cboe_volatility_signal()` · `cboe_put_call_signal()` · `cboe_vx_futures_signal()` · `cftc_tff_signal()` · `cftc_cot_signal()` · `finra_short_signal()` · `form4_signal()` · `fear_greed_signal()` · `polymarket_signal()` · `kalshi_signal()` · `hyperliquid_funding_signal()` · `hyperliquid_perp_signal()` · `stablecoin_signal()` · `defi_tvl_signal()` · `gpu_spot_signal()` · `china_macro_signal()`.
@@ -103,7 +106,7 @@ Each row: **what real-money signal it reads · when to reach for it · how fresh
 | Source · entry points | Reads | Reach for it when | Cadence · traps |
 |---|---|---|---|
 | **`PolymarketProvider`** · T1<br>`search_events()` `list_events()` `get_price_history()` `get_order_book()` | Real-money odds on named events: wars, elections, recessions, Fed decisions, price targets, tech milestones | An event with a date exists or might exist. Check first for geopolitics, politics and any long-tail "will X happen" | Real-time. Under ~100K USD volume is indicative only. Search results are unfiltered: read the title and end date before quoting. An empty result means no contract, **not** 0%. `yes_probability` is `None` on non-Yes/No markets; read `outcomes` |
-| **`KalshiProvider`** · T1<br>`list_series()` `list_markets()` `get_candlesticks()` `get_order_book()` | CFTC-regulated contracts: `KXFED` (Fed funds after each meeting), `KXRECSSNBER`, `KXCPIYOY`, `KXU3`, `KXGDP`, `KXINX`, `KXWTI`, `KXBTC` | US macro prints, per-meeting Fed odds, index and commodity ranges; the second venue that cross-checks Polymarket | Real-time. No keyword search over markets: find the series with `list_series()` (always pass `category`), then list it. An unknown series returns an empty list, not an error. A book with no orders has `yes_probability` `None`, not 50%. `KXFED` strikes are "upper bound above X%" thresholds: a ladder to read across, not one number |
+| **`KalshiProvider`** · T1<br>`list_series()` `list_markets()` `list_all_markets()` `get_candlesticks()` `get_order_book()` | CFTC-regulated contracts: `KXFED` (Fed funds after each meeting), `KXRECSSNBER`, `KXCPIYOY`, `KXU3`, `KXGDP`, `KXINX`, `KXWTI`, `KXBTC` | US macro prints, per-meeting Fed odds, index and commodity ranges; the second venue that cross-checks Polymarket | Real-time. No keyword search over markets: find the series with `list_series()` (always pass `category`), then list it. An unknown series returns an empty list, not an error. A book with no orders has `yes_probability` `None`, not 50%. `KXFED` strikes are "upper bound above X%" thresholds: a ladder to read across, not one number. `list_markets()` is one page (`limit` rows, not in date order): use `list_all_markets()` for a whole series. `kalshi_signal()` quotes the nearest open event (the next meeting) and puts its full ladder in `output.notes`; pass `event_ticker` (e.g. KXFED-27MAR) for a later one |
 
 ### Rates, the Fed and dollar liquidity
 
@@ -120,7 +123,7 @@ Each row: **what real-money signal it reads · when to reach for it · how fresh
 | Source · entry points | Reads | Reach for it when | Cadence · traps |
 |---|---|---|---|
 | **`YahooPriceProvider`** · T1<br>`get_history()` | Daily / weekly / monthly OHLCV for almost anything listed: US stocks and ETFs, `=F` futures, `=X` FX, `^VIX`, `^MOVE`, `DX-Y.NYB`, `BTC-USD`, `0700.HK`, `600519.SS`, `RHM.DE` | Any single name, sector ETF, commodity or currency; relative strength between two assets; realized volatility to set against implied | Needs `yfinance`. During market hours the last bar is the session in progress. FX and indices report zero volume. For a dated price card without `yfinance`, use `yahoo_signal()` |
-| **`YFinanceProvider`** · T1<br>`get_expirations()` `get_chain()` | A US options chain with Greeks: ATM IV, `implied_move()`, put/call volume and OI ratios, `max_pain()`, per-strike delta | The best probability source for one US stock or ETF: the expected range into earnings or an event, crash odds (the absolute put delta approximates the chance of finishing below that strike), whether premium is rich (IV vs realized) | Needs `yfinance`. The default expiry is the nearest, often 0DTE with no Greeks: pick one 2–6 weeks out, or the first one after the event. Outside US market hours bid/ask can be 0 and IV meaningless |
+| **`YFinanceProvider`** · T1<br>`get_expirations()` `get_chain()` | A US options chain with Greeks: ATM IV, `implied_move()`, put/call volume and OI ratios, `max_pain()`, per-strike delta | The best probability source for one US stock or ETF: the expected range into earnings or an event, crash odds (the absolute put delta approximates the chance of finishing below that strike), whether premium is rich (IV vs realized) | Needs `yfinance`. `get_expirations()` returns an object, not a list: the dates are its `.expirations` tuple. The default expiry is the nearest, often 0DTE with no Greeks: pick one 2–6 weeks out, or the first one after the event. Before the US open Yahoo sends bid 0 / ask 0: `atm_iv` and `implied_move()` are then `None` and `quote_warning` says why. Report options as unavailable and retry in regular hours; never quote an IV from an unquoted chain |
 | **`CboeProvider`** · T1–2<br>`get_vix_term_structure()` `get_put_call_ratios()` `get_vx_futures()` `get_index_history()` | Index-option fear pricing: the VIX family (`VIX9D` to `VIX1Y`), `SKEW`, `VVIX`, the VIX / VIX3M ratio, equity put/call, the VX futures curve | US equity risk, crash-hedging demand, "is this a panic or a drift" | End-of-day: today's files fill in after the close. Backwardation (VIX above VIX3M) is acute stress and rare. Put/call is a one-day reading with no trend. Check `source`: index history can fall back to Yahoo |
 | **`CftcCotProvider`** · T2<br>`list_reports()` `get_financial_positioning()` | Who holds the futures. COT: managed money vs producers in physical commodities. TFF: asset managers vs leveraged funds in `ES`, `NQ`, `ZN`, `ZT`, `DX`, `6J`, `6E`, `VX`, `BTC` | Crowding and squeeze risk; whether a move is owned by fast money or real money | **Weekly: positions as of Tuesday, released Friday.** A card is 3–10 days old by design, so never read it as today's flow. `list_reports()` covers physical commodities only and is empty for index, rate and FX futures: use `get_financial_positioning()`. About 5 s per call |
 | **`FinraProvider`** · T2<br>`get_short_volume()` `get_short_volume_history()` `get_many()` | The share of a US ticker's off-exchange volume that was sold short, per day | Single-stock pressure: is selling aggressive relative to the name's own recent sessions | **Daily short-sale volume, not short interest** (the outstanding position, published twice a month, is not here). 40–50% is ordinary market-making. Compare a ticker only with its own history. Posts in the US evening |

@@ -57,7 +57,7 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 
 </details>
 
-**Requirements:** Python 3.10+. Twenty-two of the twenty-four providers — and all signal cards, topic snapshots and the CLI — run on the standard library alone. Price history through `YahooPriceProvider` and options chains through `YFinanceProvider` need one package — the skill uses [`uv`](https://docs.astral.sh/uv/) to supply it on the fly (`uv run --with yfinance …`); `pip install yfinance` works too.
+**Requirements:** Python 3.10+. Twenty-two of the twenty-four providers — and all signal cards, topic snapshots and the CLI — run on the standard library alone. Price history through `YahooPriceProvider` and options chains through `YFinanceProvider` need one package — the skill uses [`uv`](https://docs.astral.sh/uv/) to supply it on the fly (`uv run --no-project --with yfinance …`, where `--no-project` stops `uv` from building a `.venv` inside the skill folder); `pip install yfinance` works too.
 
 Want the Python package and the `digital-oracle` command without an agent? See [Python package & CLI](#python-package--cli).
 
@@ -72,6 +72,14 @@ Want the Python package and the `digital-oracle` command without an agent? See [
 - **[Freshness-aware health check](#verify-it-yourself).** The live smoke now reports `STALE` when a feed answers but has quietly stopped updating, and `UNREACHABLE` when a host never answers; CI runs the offline suite on Python 3.10–3.13 and a nightly job runs the live check and publishes a ledger.
 
 Everything from v1.1 still imports and behaves the same, and there is still no API key anywhere.
+
+### v1.2.1 fixes
+
+Three bugs found by installing the skill into an empty environment and asking it real questions:
+
+- **No made-up options numbers before the open.** Before the US open Yahoo serves options with bid 0 / ask 0, and v1.2.0 turned that into an "ATM IV" of 0.78% and an expected move of 0. Now `atm_iv` and `implied_move()` are `None` and `chain.quote_warning` says why; unquoted contracts carry no IV or Greeks.
+- **`kalshi_signal("KXFED")` answers about the next meeting.** It used to read the first 100 contracts and pick the most-traded one — a meeting a year out. It now pages through the whole series, quotes the nearest open event and reports its full strike ladder; `event_ticker=` picks another meeting, and `KalshiProvider.list_all_markets` follows the cursor for you.
+- **`uv run --no-project --with yfinance`.** Without `--no-project`, `uv` built a `.venv` inside the installed skill folder.
 
 ## What it can answer
 

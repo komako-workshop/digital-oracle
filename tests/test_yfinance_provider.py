@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import math
 import unittest
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 from digital_oracle.providers.yfinance_provider import (
+    MIN_PLAUSIBLE_IV,
+    UNQUOTED_CHAIN_WARNING,
     OptionContract,
     OptionGreeks,
     OptionsChain,
@@ -610,6 +614,271 @@ class EdgeCaseTests(unittest.TestCase):
         self.assertIsNotNone(g2)
         assert g1 is not None and g2 is not None
         self.assertNotAlmostEqual(g1.delta, g2.delta, places=3)
+
+
+# ---------------------------------------------------------------------------
+# Unquoted chains: before the US open Yahoo zeroes every bid and ask
+# ---------------------------------------------------------------------------
+
+
+def _unquoted(rows: list[dict[str, Any]], *, iv: float) -> list[dict[str, Any]]:
+    """The same contracts as Yahoo serves them pre-market: last trade, volume and
+    open interest intact, bid 0 / ask 0, and a solver-bracket "implied volatility"."""
+    return [{**row, "bid": 0.0, "ask": 0.0, "impliedVolatility": iv} for row in rows]
+
+
+#: The ATM "IV" a bare-install run reported before the open: 1/128 + 1e-05, i.e. 0.78%.
+SOLVER_BRACKET_IV = 0.007822500000000001
+
+
+class PreMarketUnquotedChainTests(unittest.TestCase):
+    """A chain with no quotes must say so — never an IV of 0.78% and an expected move of 0."""
+
+    def setUp(self) -> None:
+        fake = FakeOptionsFetcher(
+            calls=_unquoted(_FAKE_CALLS, iv=SOLVER_BRACKET_IV),
+            puts=_unquoted(_FAKE_PUTS, iv=SOLVER_BRACKET_IV),
+        )
+        self.chain = YFinanceProvider(fetcher=fake).get_chain(
+            OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION)
+        )
+
+    def test_atm_iv_is_unavailable_not_a_fraction_of_a_percent(self) -> None:
+        self.assertIsNone(self.chain.atm_iv)
+
+    def test_expected_move_is_unavailable_not_zero(self) -> None:
+        move = self.chain.implied_move()
+        self.assertIsNone(move)
+        self.assertNotEqual(move, 0.0)
+
+    def test_chain_is_flagged_with_the_reason(self) -> None:
+        self.assertFalse(self.chain.atm_quoted)
+        self.assertEqual(self.chain.quote_warning, UNQUOTED_CHAIN_WARNING)
+        self.assertEqual(
+            UNQUOTED_CHAIN_WARNING,
+            "Options chain has zero bid/ask quotes (pre-market or illiquid); "
+            "retry during regular US market hours",
+        )
+
+    def test_no_contract_carries_a_made_up_number(self) -> None:
+        for contract in (*self.chain.calls, *self.chain.puts):
+            with self.subTest(contract=contract.contract_symbol):
+                self.assertFalse(contract.is_quoted)
+                self.assertFalse(contract.has_two_sided_quote)
+                self.assertIsNone(contract.mid, "a 0/0 quote has no midpoint")
+                self.assertIsNone(contract.implied_volatility)
+                self.assertIsNone(contract.greeks, "Greeks from a solver-bracket IV are noise")
+                # What Yahoo did report is still there.
+                self.assertEqual((contract.bid, contract.ask), (0.0, 0.0))
+                self.assertIsNotNone(contract.last_price)
+
+    def test_last_trade_does_not_stand_in_for_a_quote(self) -> None:
+        """The old fallback priced the straddle off yesterday's last trades."""
+        self.assertIsNotNone(self.chain.atm_call.last_price)  # type: ignore[union-attr]
+        self.assertIsNotNone(self.chain.atm_put.last_price)  # type: ignore[union-attr]
+        self.assertIsNone(self.chain.implied_move())
+
+    def test_positioning_fields_survive(self) -> None:
+        """Volume and open interest are yesterday's facts, valid without a quote."""
+        self.assertAlmostEqual(self.chain.put_call_volume_ratio, 6200 / 7800, places=4)
+        self.assertAlmostEqual(self.chain.put_call_oi_ratio, 19000 / 24000, places=4)
+        self.assertEqual(self.chain.total_open_interest, 43000)
+        self.assertEqual(self.chain.atm_strike, 150.0)
+        self.assertIn(self.chain.max_pain(), {130.0, 140.0, 150.0, 160.0, 170.0})
+
+    def test_every_solver_bracket_value_is_rejected(self) -> None:
+        for iv in (1e-05, 0.007822500000000001, 0.03126, 0.06251, 0.12501, 0.25001, 0.50001):
+            with self.subTest(iv=iv):
+                fake = FakeOptionsFetcher(calls=_unquoted(_FAKE_CALLS, iv=iv), puts=_unquoted(_FAKE_PUTS, iv=iv))
+                chain = YFinanceProvider(fetcher=fake).get_chain(
+                    OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION)
+                )
+                self.assertIsNone(chain.atm_iv)
+                self.assertIsNone(chain.implied_move())
+                self.assertEqual(chain.quote_warning, UNQUOTED_CHAIN_WARNING)
+
+    def test_missing_quotes_count_as_unquoted(self) -> None:
+        rows = [{key: value for key, value in row.items() if key not in ("bid", "ask")} for row in _FAKE_CALLS]
+        nan_rows = [{**row, "bid": float("nan"), "ask": float("nan")} for row in _FAKE_PUTS]
+        chain = YFinanceProvider(fetcher=FakeOptionsFetcher(calls=rows, puts=nan_rows)).get_chain(
+            OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION)
+        )
+        self.assertIsNone(chain.atm_iv)
+        self.assertIsNone(chain.implied_move())
+        self.assertEqual(chain.quote_warning, UNQUOTED_CHAIN_WARNING)
+        self.assertTrue(all(contract.implied_volatility is None for contract in (*chain.calls, *chain.puts)))
+
+
+class QuotedChainTests(unittest.TestCase):
+    """Regular-hours quotes are untouched by the guard."""
+
+    def setUp(self) -> None:
+        self.chain = YFinanceProvider(fetcher=FakeOptionsFetcher()).get_chain(
+            OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION)
+        )
+
+    def test_quoted_chain_has_no_warning(self) -> None:
+        self.assertTrue(self.chain.atm_quoted)
+        self.assertIsNone(self.chain.quote_warning)
+
+    def test_numbers_are_the_same_as_before(self) -> None:
+        self.assertAlmostEqual(self.chain.atm_iv, 0.255)
+        self.assertAlmostEqual(self.chain.implied_move(), 8.6 / 150.0, delta=0.001)
+        for contract in (*self.chain.calls, *self.chain.puts):
+            with self.subTest(contract=contract.contract_symbol):
+                self.assertTrue(contract.is_quoted)
+                self.assertTrue(contract.has_two_sided_quote)
+                self.assertIsNotNone(contract.mid)
+                self.assertIsNotNone(contract.implied_volatility)
+                self.assertIsNotNone(contract.greeks)
+
+    def test_empty_chain_has_nothing_to_warn_about(self) -> None:
+        chain = OptionsChain(ticker="X", expiration="2026-04-17", underlying_price=100.0, calls=(), puts=())
+        self.assertIsNone(chain.quote_warning)
+        self.assertFalse(chain.atm_quoted)
+        self.assertIsNone(chain.atm_iv)
+
+    def test_one_sided_quote_keeps_its_midpoint_and_iv(self) -> None:
+        """A far out-of-the-money contract offered at 0.08 with no bid is a real, if thin, quote."""
+        fake = FakeOptionsFetcher(
+            calls=[*_FAKE_CALLS, {"contractSymbol": "FAR", "strike": 200.0, "bid": 0.0, "ask": 0.08,
+                                  "impliedVolatility": 0.41, "lastPrice": 0.02}],
+        )
+        chain = YFinanceProvider(fetcher=fake).get_chain(OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION))
+        far = chain.calls[-1]
+        self.assertTrue(far.is_quoted)
+        self.assertFalse(far.has_two_sided_quote)
+        self.assertAlmostEqual(far.mid, 0.04)
+        self.assertAlmostEqual(far.implied_volatility, 0.41)
+        self.assertIsNotNone(far.greeks)
+        self.assertIsNone(chain.quote_warning)  # the ATM is still two-sided
+
+    def test_solver_floor_iv_on_a_quoted_contract_is_dropped(self) -> None:
+        """Deep in-the-money contracts quoted below intrinsic value come back with IV 1e-05."""
+        fake = FakeOptionsFetcher(
+            calls=[{"contractSymbol": "DEEP", "strike": 100.0, "bid": 49.0, "ask": 49.6,
+                    "impliedVolatility": 1.0000000000000003e-05}, *_FAKE_CALLS],
+        )
+        chain = YFinanceProvider(fetcher=fake).get_chain(OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION))
+        deep = chain.calls[0]
+        self.assertLess(1.0000000000000003e-05, MIN_PLAUSIBLE_IV)
+        self.assertTrue(deep.has_two_sided_quote)
+        self.assertAlmostEqual(deep.mid, 49.3)
+        self.assertIsNone(deep.implied_volatility)
+        self.assertIsNone(deep.greeks)
+        self.assertAlmostEqual(chain.atm_iv, 0.255)  # the ATM reading is unaffected
+
+    def test_low_but_real_iv_is_kept(self) -> None:
+        fake = FakeOptionsFetcher(
+            calls=[{"contractSymbol": "CALM", "strike": 150.0, "bid": 1.0, "ask": 1.1, "impliedVolatility": 0.012}],
+            puts=[{"contractSymbol": "CALM-P", "strike": 150.0, "bid": 1.0, "ask": 1.1, "impliedVolatility": 0.014}],
+        )
+        chain = YFinanceProvider(fetcher=fake).get_chain(OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION))
+        self.assertAlmostEqual(chain.atm_iv, 0.013)
+        self.assertIsNone(chain.quote_warning)
+
+
+class PartlyQuotedChainTests(unittest.TestCase):
+    """The insidious case: one ATM leg quoted, the other 0/0 — the average looks plausible."""
+
+    def chain_with(self, *, call: dict[str, Any], put: dict[str, Any] | None) -> OptionsChain:
+        base = {"strike": 150.0, "lastPrice": 4.0, "volume": 10, "openInterest": 100}
+        fake = FakeOptionsFetcher(
+            calls=[{**base, "contractSymbol": "C", **call}],
+            puts=[] if put is None else [{**base, "contractSymbol": "P", **put}],
+        )
+        return YFinanceProvider(fetcher=fake).get_chain(OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION))
+
+    def test_unquoted_put_blocks_the_atm_reading(self) -> None:
+        chain = self.chain_with(call={"bid": 5.0, "ask": 5.4, "impliedVolatility": 0.25},
+                                put={"bid": 0.0, "ask": 0.0, "impliedVolatility": 1e-05})
+        self.assertFalse(chain.atm_quoted)
+        self.assertIsNone(chain.atm_iv, "half of 25% is not the ATM IV")
+        self.assertIsNone(chain.implied_move(), "a call alone is not a straddle")
+        self.assertEqual(
+            chain.quote_warning,
+            "ATM strike 150 has no two-sided bid/ask quote (call bid 5.0 / ask 5.4, put bid 0.0 / ask 0.0; "
+            "pre-market or illiquid); retry during regular US market hours",
+        )
+        # The quoted leg keeps its own numbers.
+        self.assertAlmostEqual(chain.atm_call.implied_volatility, 0.25)  # type: ignore[union-attr]
+        self.assertIsNotNone(chain.atm_call.greeks)  # type: ignore[union-attr]
+
+    def test_one_sided_atm_quote_blocks_it_too(self) -> None:
+        chain = self.chain_with(call={"bid": 0.0, "ask": 12.0, "impliedVolatility": 0.99},
+                                put={"bid": 3.2, "ask": 3.6, "impliedVolatility": 0.26})
+        self.assertIsNone(chain.atm_iv)
+        self.assertIsNone(chain.implied_move())
+        self.assertIn("call bid 0.0 / ask 12.0", chain.quote_warning or "")
+
+    def test_missing_quote_fields_are_named_in_the_warning(self) -> None:
+        chain = self.chain_with(call={"bid": 5.0, "ask": 5.4, "impliedVolatility": 0.25},
+                                put={"impliedVolatility": 0.26})
+        self.assertIn("put bid n/a / ask n/a", chain.quote_warning or "")
+
+    def test_calls_only_chain_reads_the_call(self) -> None:
+        chain = self.chain_with(call={"bid": 5.0, "ask": 5.4, "impliedVolatility": 0.25}, put=None)
+        self.assertTrue(chain.atm_quoted)
+        self.assertAlmostEqual(chain.atm_iv, 0.25)
+        self.assertIsNone(chain.implied_move())  # no put, no straddle
+        self.assertIsNone(chain.quote_warning)
+
+    def test_unknown_underlying_has_no_atm_to_warn_about(self) -> None:
+        fake = FakeOptionsFetcher(underlying_price=None)
+        chain = YFinanceProvider(fetcher=fake).get_chain(OptionsChainQuery(ticker="AAPL", expiration=FUTURE_EXPIRATION))
+        self.assertIsNone(chain.atm_iv)
+        self.assertIsNone(chain.quote_warning)
+
+
+class RealPreMarketPayloadTests(unittest.TestCase):
+    """NVDA as Yahoo served it at 07:47 ET: the ATM put and its neighbour arrive 0/0."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        payload = json.loads(
+            (Path(__file__).resolve().parent / "fixtures" / "yfinance_nvda_premarket.json").read_text()
+        )
+        fake = FakeOptionsFetcher(
+            expirations=(payload["expiration"],), underlying_price=payload["underlying"],
+            calls=payload["calls"], puts=payload["puts"],
+        )
+        cls.payload = payload
+        cls.chain = YFinanceProvider(fetcher=fake).get_chain(
+            OptionsChainQuery(ticker="NVDA", expiration=FUTURE_EXPIRATION)
+        )
+
+    def test_fixture_is_the_trap_it_claims_to_be(self) -> None:
+        put = next(row for row in self.payload["puts"] if row["strike"] == 135.0)
+        call = next(row for row in self.payload["calls"] if row["strike"] == 135.0)
+        self.assertEqual((put["bid"], put["ask"]), (0.0, 0.0))
+        self.assertLess(put["impliedVolatility"], MIN_PLAUSIBLE_IV)
+        # What v1.2.0 reported: an "ATM IV" of ~33% and a move from the call alone.
+        self.assertAlmostEqual((call["impliedVolatility"] + put["impliedVolatility"]) / 2, 0.327, places=3)
+
+    def test_atm_reading_is_withheld(self) -> None:
+        self.assertEqual(self.chain.atm_strike, 135.0)
+        self.assertFalse(self.chain.atm_quoted)
+        self.assertIsNone(self.chain.atm_iv)
+        self.assertIsNone(self.chain.implied_move())
+        self.assertEqual(
+            self.chain.quote_warning,
+            "ATM strike 135 has no two-sided bid/ask quote (call bid 3.85 / ask 8.25, put bid 0.0 / ask 0.0; "
+            "pre-market or illiquid); retry during regular US market hours",
+        )
+
+    def test_unquoted_contracts_lose_their_artefacts_only(self) -> None:
+        by_strike = {contract.strike: contract for contract in self.chain.puts}
+        for strike in (90.0, 130.0, 135.0):
+            with self.subTest(strike=strike):
+                self.assertFalse(by_strike[strike].is_quoted)
+                self.assertIsNone(by_strike[strike].implied_volatility)
+                self.assertIsNone(by_strike[strike].greeks)
+                self.assertIsNotNone(by_strike[strike].open_interest)
+        self.assertAlmostEqual(by_strike[140.0].implied_volatility, 0.738, places=3)
+        self.assertIsNotNone(by_strike[140.0].greeks)
+        self.assertEqual(self.chain.total_open_interest, sum(
+            row["openInterest"] for row in (*self.payload["calls"], *self.payload["puts"])
+        ))
 
 
 if __name__ == "__main__":

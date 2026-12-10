@@ -483,10 +483,12 @@ class SkillAtlasTests(unittest.TestCase):
             "HyperliquidProvider": ("`trend n/a`", "`annualized_pct`", "`open_interest_usd`"),
             "FedFundsFuturesProvider": ("monthly average rate, not per-meeting odds", "`KXFED`",
                                         "never call `CMEFedWatchProvider`", "`current_effr`"),
-            "KalshiProvider": ("`KXFED`", "always pass `category`", "not 50%"),
+            "KalshiProvider": ("`KXFED`", "always pass `category`", "not 50%", "`list_markets()` is one page",
+                               "`list_all_markets()`", "nearest open event", "`event_ticker`", "`output.notes`"),
             "PolymarketProvider": ("**not** 0%", "100K USD"),
             "EastmoneyProvider": ("after the close", "derived"),
-            "YFinanceProvider": ("0DTE", "`yfinance`"),
+            "YFinanceProvider": ("0DTE", "`yfinance`", "returns an object, not a list", "`.expirations`",
+                                 "bid 0 / ask 0", "`quote_warning`", "never quote an IV from an unquoted chain"),
             "YahooPriceProvider": ("`yfinance`", "`yahoo_signal()`"),
             "EdgarProvider": ("10b5-1", "`filings_failed`"),
             "FredProvider": ("3.60 = 360 bp", "`change_vs_previous`"),
@@ -602,8 +604,54 @@ class SkillContractTests(unittest.TestCase):
                 for name in getattr(args, "only", []):
                     self.assertIn(name, providers)
         bash = "\n".join(BASH_BLOCK.findall(skill))
-        self.assertIn("uv run --with yfinance", bash)
+        self.assertIn("uv run --no-project --with yfinance", bash)
         self.assertNotIn("pip install .", skill, "the skill runs in place; installing is the README's business")
+
+    def test_uv_never_runs_as_a_project_inside_the_skill_folder(self) -> None:
+        """The skill folder holds a pyproject.toml, so a bare ``uv run`` builds a .venv inside it."""
+        sources = [*DOCS, "digital_oracle/providers/yahoo.py", "digital_oracle/providers/yfinance_provider.py"]
+        seen = 0
+        for name in sources:
+            for line in read(name).splitlines():
+                if "uv run" not in line:
+                    continue
+                seen += 1
+                with self.subTest(file=name, line=line.strip()[:80]):
+                    self.assertEqual(line.count("uv run"), line.count("uv run --no-project"))
+            with self.subTest(file=name):
+                self.assertNotIn("--target .deps", read(name), "do not tell the agent to install into the skill folder")
+        self.assertGreaterEqual(seen, 5, "SKILL.md, both READMEs and both ImportError messages name the command")
+        self.assertIn("`--no-project`", read("SKILL.md"), "say why the flag is there")
+
+    def test_options_docs_describe_the_unquoted_chain_guard(self) -> None:
+        from digital_oracle.providers.yfinance_provider import UNQUOTED_CHAIN_WARNING
+
+        reference = " ".join(read("references/providers.md").split())
+        self.assertIn(UNQUOTED_CHAIN_WARNING, reference, "the reference must quote the warning the code emits")
+        for name in ("atm_quoted", "quote_warning", "is_quoted", "has_two_sided_quote"):
+            with self.subTest(name=name):
+                self.assertIn(name, reference)
+                owner = digital_oracle.OptionContract if "is_quoted" in name or "two_sided" in name \
+                    else digital_oracle.OptionsChain
+                self.assertIsInstance(getattr(owner, name), property)
+
+    def test_get_expirations_return_shape_is_spelled_out(self) -> None:
+        fields = [field.name for field in dataclasses.fields(digital_oracle.OptionsExpirations)]
+        self.assertEqual(fields, ["ticker", "expirations"])
+        reference = read("references/providers.md")
+        self.assertIn("# -> OptionsExpirations, an object, NOT a list", reference)
+        self.assertIn("expirations.expirations -> (", reference)
+
+    def test_kalshi_signal_docs_match_its_default(self) -> None:
+        parameters = inspect.signature(signals_module.kalshi_signal).parameters
+        self.assertEqual(parameters["prefer"].default, "nearest")
+        self.assertIsNone(parameters["event_ticker"].default)
+        reference = read("references/providers.md")
+        for phrase in ('`prefer="nearest"`', '`event_ticker="KXFED-27MAR"`', '`prefer="volume"`', "`output.notes`",
+                       "kalshi.list_all_markets("):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, reference)
+        self.assertIn('f"NOTE {note}"', "\n".join(python_blocks("SKILL.md")), "the example must print the notes")
 
     def test_snapshot_is_an_optional_shortcut_not_a_first_step(self) -> None:
         """Design decision: the agent routes by the atlas. Presets must not become the workflow."""
@@ -673,6 +721,11 @@ class SkillContractTests(unittest.TestCase):
 
 
 class PackagingTests(unittest.TestCase):
+    def test_readmes_name_the_current_version(self) -> None:
+        for name in ("README.md", "README.zh-CN.md"):
+            with self.subTest(doc=name):
+                self.assertRegex(read(name), rf"(?m)^#{{2,3}} .*v{re.escape(digital_oracle.__version__)}\b")
+
     def test_pyproject_version_matches_the_package(self) -> None:
         match = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', read("pyproject.toml"))
         self.assertIsNotNone(match, "pyproject.toml has no version")

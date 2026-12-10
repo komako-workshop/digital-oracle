@@ -101,6 +101,94 @@ class KalshiProviderTests(unittest.TestCase):
         self.assertEqual(params["depth"], 10)
 
 
+class PagedMarketsClient:
+    """Serves ``/markets`` page by page: ``pages[cursor]`` → (tickers, next cursor)."""
+
+    def __init__(self, pages: dict[str | None, tuple[list[str], str | None]]) -> None:
+        self.pages = pages
+        self.calls: list[Mapping[str, object]] = []
+
+    def get_json(self, url: str, *, params: Mapping[str, object] | None = None) -> Any:
+        assert url.endswith("/markets"), url
+        assert params is not None
+        self.calls.append(params)
+        tickers, cursor = self.pages[params.get("cursor")]  # type: ignore[index]
+        payload: dict[str, Any] = {
+            "markets": [{"ticker": ticker, "event_ticker": ticker.rsplit("-", 1)[0]} for ticker in tickers]
+        }
+        if cursor is not None:
+            payload["cursor"] = cursor
+        return payload
+
+
+class KalshiPaginationTests(unittest.TestCase):
+    def collect(self, pages, query: KalshiMarketQuery | None = None, **options: int):
+        client = PagedMarketsClient(pages)
+        markets = KalshiProvider(http_client=client).list_all_markets(query, **options)
+        return [market.ticker for market in markets], client
+
+    def test_follows_the_cursor_to_the_last_page(self) -> None:
+        tickers, client = self.collect(
+            {None: (["KXFED-27DEC-T1", "KXFED-27DEC-T2"], "c2"), "c2": (["KXFED-27MAR-T1"], "c3"),
+             "c3": (["KXFED-27JAN-T1"], "")},
+            KalshiMarketQuery(series_ticker="KXFED", limit=2),
+        )
+        self.assertEqual(tickers, ["KXFED-27DEC-T1", "KXFED-27DEC-T2", "KXFED-27MAR-T1", "KXFED-27JAN-T1"])
+        self.assertEqual([call["cursor"] for call in client.calls], [None, "c2", "c3"])
+        for call in client.calls:  # every page repeats the filters
+            self.assertEqual((call["limit"], call["series_ticker"], call["status"], call["mve_filter"]),
+                             (2, "KXFED", "open", "exclude"))
+
+    def test_single_page_makes_one_request(self) -> None:
+        for last_cursor in ("", None):  # Kalshi sends "" on the last page; a missing key means the same
+            with self.subTest(cursor=last_cursor):
+                tickers, client = self.collect({None: (["KXFED-27JAN-T1"], last_cursor)})
+                self.assertEqual(tickers, ["KXFED-27JAN-T1"])
+                self.assertEqual(len(client.calls), 1)
+
+    def test_max_pages_bounds_an_endless_cursor(self) -> None:
+        pages = {None: (["A-0"], "c1")}
+        pages.update({f"c{index}": ([f"A-{index}"], f"c{index + 1}") for index in range(1, 50)})
+        tickers, client = self.collect(pages, max_pages=4)
+        self.assertEqual(tickers, ["A-0", "A-1", "A-2", "A-3"])
+        self.assertEqual(len(client.calls), 4)
+        self.assertEqual(len(self.collect(pages)[1].calls), 10)  # the default bound
+
+    def test_a_cursor_that_repeats_stops_the_loop(self) -> None:
+        tickers, client = self.collect({None: (["A-1"], "loop"), "loop": (["A-2"], "loop")}, max_pages=50)
+        self.assertEqual(tickers, ["A-1", "A-2"])
+        self.assertEqual(len(client.calls), 2)
+
+    def test_an_empty_page_stops_even_with_a_cursor(self) -> None:
+        tickers, client = self.collect({None: (["A-1"], "c2"), "c2": ([], "c3"), "c3": (["A-9"], "")})
+        self.assertEqual(tickers, ["A-1"])
+        self.assertEqual(len(client.calls), 2)
+
+    def test_a_market_repeated_across_pages_is_returned_once(self) -> None:
+        tickers, _ = self.collect({None: (["A-1", "A-2"], "c2"), "c2": (["A-2", "A-3"], "")})
+        self.assertEqual(tickers, ["A-1", "A-2", "A-3"])
+
+    def test_starts_from_the_query_cursor(self) -> None:
+        tickers, client = self.collect({"c2": (["A-3"], "")}, KalshiMarketQuery(cursor="c2"))
+        self.assertEqual(tickers, ["A-3"])
+        self.assertEqual(client.calls[0]["cursor"], "c2")
+
+    def test_max_pages_must_be_positive(self) -> None:
+        with self.assertRaises(ValueError):
+            self.collect({None: ([], "")}, max_pages=0)
+
+    def test_list_markets_is_still_one_page(self) -> None:
+        client = PagedMarketsClient({None: (["A-1"], "c2"), "c2": (["A-2"], "")})
+        markets = KalshiProvider(http_client=client).list_markets(KalshiMarketQuery(limit=1))
+        self.assertEqual([market.ticker for market in markets], ["A-1"])
+        self.assertEqual(len(client.calls), 1)
+
+    def test_page_size_ceiling_matches_the_api(self) -> None:
+        from digital_oracle.providers.kalshi import MAX_PAGE_SIZE
+
+        self.assertEqual(MAX_PAGE_SIZE, 1000)  # limit=1001 is an HTTP 400
+
+
 class DollarsClient:
     """Serves the current API shape: dollar strings and fixed-point counts."""
 
