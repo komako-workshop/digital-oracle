@@ -981,6 +981,8 @@ class LogoTests(unittest.TestCase):
             self.assertNotIn("#07120D", read(path), "the bare mark is transparent")
 
     def test_banner_svg_is_valid_and_readmes_show_it(self) -> None:
+        import xml.etree.ElementTree as ET
+
         banner = ET.fromstring(read("assets/banner.svg"))
         self.assertEqual(banner.attrib.get("viewBox"), "0 0 1200 320")
         for doc in ("README.md", "README.zh-CN.md"):
