@@ -237,8 +237,9 @@ class HyperliquidProvider(SignalProvider):
         everything = parse_predicted_fundings(self._info({"type": "predictedFundings"}))
         if not coins:
             return list(everything.values())
-        missing = [coin for coin in coins if coin.strip().upper() not in everything]
-        found = [everything[coin.strip().upper()] for coin in coins if coin.strip().upper() in everything]
+        by_upper = {key.upper(): value for key, value in everything.items()}
+        missing = [coin for coin in coins if coin.strip().upper() not in by_upper]
+        found = [by_upper[coin.strip().upper()] for coin in coins if coin.strip().upper() in by_upper]
         if not found:
             raise ProviderError(f"Hyperliquid lists none of: {', '.join(missing)}")
         return found

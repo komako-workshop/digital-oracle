@@ -224,6 +224,48 @@ class GetPredictedFundingsTests(unittest.TestCase):
         provider.get_predicted_fundings(("ETH",))
         self.assertEqual(len(client.calls), 1)
 
+    def test_mixed_case_k_prefixed_perps_resolve_case_insensitively(self) -> None:
+        fundings = [
+            *PREDICTED_FUNDINGS,
+            [
+                "kPEPE",
+                [
+                    ["BinPerp", None],
+                    [
+                        "HlPerp",
+                        {
+                            "fundingRate": "0.000025",
+                            "nextFundingTime": 1796846400000,
+                            "fundingIntervalHours": 1,
+                        },
+                    ],
+                ],
+            ],
+            [
+                "kBONK",
+                [
+                    [
+                        "HlPerp",
+                        {
+                            "fundingRate": "0.000015",
+                            "nextFundingTime": 1796846400000,
+                            "fundingIntervalHours": 1,
+                        },
+                    ],
+                ],
+            ],
+        ]
+        provider = HyperliquidProvider(FakePostClient(fundings=fundings))
+        self.assertEqual([c.coin for c in provider.get_predicted_fundings(("kPEPE",))], ["kPEPE"])
+        self.assertEqual(
+            [c.coin for c in provider.get_predicted_fundings(("KPEPE", " kbonk "))],
+            ["kPEPE", "kBONK"],
+        )
+        self.assertEqual(
+            [c.coin for c in provider.get_predicted_fundings(("BTC", "kPEPE"))],
+            ["BTC", "kPEPE"],
+        )
+
 
 class ParseAssetContextsTests(unittest.TestCase):
     def test_derived_metrics(self) -> None:
