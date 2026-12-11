@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 
 from digital_oracle.providers.base import ProviderParseError
 from digital_oracle.providers.kalshi import KALSHI_API_URL, KalshiProvider
-from digital_oracle.providers.polymarket import CLOB_BASE_URL, PolymarketProvider
+from digital_oracle.providers.polymarket import DATA_API_BASE_URL, PolymarketProvider
 
 DAY = 86400
 HOUR = 3600
@@ -244,27 +244,34 @@ class KalshiPriceHistoryTests(unittest.TestCase):
 
 def polymarket_points(days: int = 36, *, start: float = 0.70, step: float = -0.01) -> list[dict[str, Any]]:
     return [
-        {"t": MIDNIGHT + 35 - (days - 1 - index) * DAY, "p": round(start + step * index, 4)}
+        {"timestamp": MIDNIGHT + 35 - (days - 1 - index) * DAY, "price": round(start + step * index, 4)}
         for index in range(days)
     ]
 
 
 class PolymarketPriceHistoryTests(unittest.TestCase):
     def test_url_and_default_params(self) -> None:
-        client = FakeJsonClient({"history": polymarket_points(3)})
+        client = FakeJsonClient({"data": polymarket_points(3)})
         history = PolymarketProvider(client).get_price_history(TOKEN)
         self.assertEqual(
-            client.calls, [(f"{CLOB_BASE_URL}/prices-history", {"market": TOKEN, "interval": "max", "fidelity": 1440})]
+            client.calls,
+            [(f"{DATA_API_BASE_URL}/v2/prices-history", {"token_id": TOKEN, "interval": "max", "bucket_seconds": 86400})],
         )
         self.assertEqual(history.token_id, TOKEN)
         self.assertEqual(history.interval, "max")
 
     def test_custom_interval_and_fidelity(self) -> None:
-        client = FakeJsonClient({"history": []})
+        client = FakeJsonClient({"data": []})
         PolymarketProvider(client).get_price_history(f"  {TOKEN} ", interval="1w", fidelity=60)
-        self.assertEqual(client.calls[0][1], {"market": TOKEN, "interval": "1w", "fidelity": 60})
+        self.assertEqual(client.calls[0][1], {"token_id": TOKEN, "interval": "1w", "bucket_seconds": 3600})
         PolymarketProvider(client).get_price_history(TOKEN, interval="1d", fidelity=0)
-        self.assertEqual(client.calls[1][1]["fidelity"], 1)
+        self.assertEqual(client.calls[1][1]["bucket_seconds"], 60)
+
+    def test_legacy_clob_history_shape_still_parses(self) -> None:
+        rows = [{"t": 1794096035, "p": 0.42}, {"t": 1794182435, "p": 0.48}]
+        history = PolymarketProvider(FakeJsonClient({"history": rows})).get_price_history(TOKEN)
+        self.assertEqual(len(history.points), 2)
+        self.assertEqual(history.latest_probability, 0.48)
 
     def test_every_documented_interval_is_accepted(self) -> None:
         client = FakeJsonClient({"history": []})
@@ -300,14 +307,14 @@ class PolymarketPriceHistoryTests(unittest.TestCase):
         self.assertEqual(history.latest_date, "2026-11-10")
 
     def test_latest_and_deltas(self) -> None:
-        history = PolymarketProvider(FakeJsonClient({"history": polymarket_points(36)})).get_price_history(TOKEN)
+        history = PolymarketProvider(FakeJsonClient({"data": polymarket_points(36)})).get_price_history(TOKEN)
         self.assertEqual(history.latest_date, "2026-12-09")
         self.assertAlmostEqual(history.latest_probability, 0.35)
         self.assertAlmostEqual(history.delta_7d, -0.07)
         self.assertAlmostEqual(history.delta_30d, -0.30)
 
     def test_short_history_has_no_30d_delta(self) -> None:
-        history = PolymarketProvider(FakeJsonClient({"history": polymarket_points(10)})).get_price_history(TOKEN)
+        history = PolymarketProvider(FakeJsonClient({"data": polymarket_points(10)})).get_price_history(TOKEN)
         self.assertAlmostEqual(history.delta_7d, -0.07)
         self.assertIsNone(history.delta_30d)
 

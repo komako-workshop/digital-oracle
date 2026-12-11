@@ -13,6 +13,7 @@ from .base import ProviderParseError, SignalProvider
 
 GAMMA_BASE_URL = "https://gamma-api.polymarket.com"
 CLOB_BASE_URL = "https://clob.polymarket.com"
+DATA_API_BASE_URL = "https://data-api.polymarket.com"
 
 
 def _json_list(value: object, *, field_name: str) -> list[object]:
@@ -395,17 +396,27 @@ class PolymarketProvider(SignalProvider):
         if interval not in PRICE_HISTORY_INTERVALS:
             raise ValueError(f"interval must be one of {', '.join(PRICE_HISTORY_INTERVALS)}")
         payload = self.http_client.get_json(
-            f"{CLOB_BASE_URL}/prices-history",
-            params={"market": cleaned, "interval": interval, "fidelity": max(1, int(fidelity))},
+            f"{DATA_API_BASE_URL}/v2/prices-history",
+            params={
+                "token_id": cleaned,
+                "interval": interval,
+                "bucket_seconds": max(1, int(fidelity)) * 60,
+            },
         )
-        if not isinstance(payload, Mapping) or not isinstance(payload.get("history"), list):
-            raise ProviderParseError("expected prices-history payload.history to be a list")
+        raw_rows = None
+        if isinstance(payload, Mapping):
+            if isinstance(payload.get("data"), list):
+                raw_rows = payload["data"]
+            elif isinstance(payload.get("history"), list):
+                raw_rows = payload["history"]
+        if raw_rows is None:
+            raise ProviderParseError("expected prices-history payload.data to be a list")
         points: list[PolymarketPricePoint] = []
-        for raw in payload["history"]:
+        for raw in raw_rows:
             if not isinstance(raw, Mapping):
                 continue
-            stamp = _coerce_float(raw.get("t"))
-            price = _coerce_float(raw.get("p"))
+            stamp = _coerce_float(raw.get("timestamp") if "timestamp" in raw else raw.get("t"))
+            price = _coerce_float(raw.get("price") if "price" in raw else raw.get("p"))
             if stamp is None or price is None:
                 continue
             points.append(PolymarketPricePoint(int(stamp), utc_date_from_epoch(stamp), price))
