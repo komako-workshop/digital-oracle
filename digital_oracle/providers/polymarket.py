@@ -198,7 +198,7 @@ class PolymarketEventQuery:
     title_contains: str | None = None  # client-side filter on event title
 
 
-#: Lookback windows the CLOB ``prices-history`` endpoint accepts.
+#: Lookback windows the Data API v2 ``prices-history`` endpoint accepts.
 PRICE_HISTORY_INTERVALS = ("1h", "6h", "1d", "1w", "1m", "max")
 
 

@@ -1,7 +1,7 @@
 ---
 name: digital-oracle
-version: 1.2.1
-description: "Read what markets are paying for instead of what commentators are saying. Digital Oracle turns 24 zero-API-key live financial sources into dated, deterministic signal cards: Polymarket and Kalshi odds, fed funds futures, FRED credit spreads and breakevens, the Treasury curve and auctions, NY Fed liquidity, CBOE VIX term structure, CFTC positioning, FINRA short volume, SEC EDGAR insider trades, options chains, Hyperliquid funding, stablecoin flows, H100 GPU spot prices and China A-share fund flow. It then cross-checks where those markets disagree. Use it for any forecast, probability, pricing or positioning question: recession or Fed odds, war and election risk, 'is AI a bubble', 'should I buy gold / NVDA / BTC', single stocks (US, Hong Kong, China A-shares), sectors, crypto, commodities, FX and rates, or 'what is the market pricing for X', in any language."
+version: 1.2.2
+description: "Use Digital Oracle for prediction market research and macro forecasting. Compare Polymarket and Kalshi odds, check how prices changed over 7 or 30 days, and test whether credit, rates or positioning tell the same story. Use for questions about recession probability, the next Fed decision, inflation, elections, geopolitical risk, gold, FX, rates, US and Hong Kong stocks, crypto, or AI infrastructure demand. Choose relevant signals from 24 zero-API-key live financial sources including FRED, CFTC, CBOE, NY Fed, SEC EDGAR, FINRA, Hyperliquid, H100 GPU spot rentals and China A-share flows. Check contract terms, liquidity, data dates and gaps before interpreting a price. Answer in the user's language with dated evidence and what would change the conclusion."
 metadata: { "openclaw": { "emoji": "📈", "requires": { "bins": ["uv"] } } }
 ---
 
@@ -19,9 +19,10 @@ A headline is an opinion. A price is an opinion somebody paid for. This skill gi
 2. **Numbers come from code.** Quote cards as printed: value, change, direction, date. No arithmetic by eye.
 3. **Every number carries its date.** Stale is stale and missing is missing. Never fill a gap from memory.
 4. **Independent signals, matched horizons.** At least three that do not derive from each other. A one-week options read does not outvote a two-year curve; they answer different questions.
-5. **Disagreement is the product.** Never majority-vote. Explain why two markets price the same thing differently.
-6. **Be falsifiable.** Every call ships with observable triggers that would break it.
-7. **Answer in the user's language.** 中文提问，就出中文报告。Tickers, series ids and card numbers stay verbatim.
+5. **Check the contracts.** Compare event definitions, deadlines, strike thresholds and settlement rules. If they differ, label the difference before comparing prices.
+6. **Disagreement is the product.** Never majority-vote. Explain why two markets price the same thing differently.
+7. **Be falsifiable.** Every call ships with observable triggers that would break it.
+8. **Answer in the user's language.** 中文提问，就出中文报告。Tickers, series ids and card numbers stay verbatim.
 
 ## Evidence hierarchy
 

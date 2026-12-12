@@ -6,7 +6,7 @@
   </a>
 </p>
 
-**让 AI Agent 用市场价格、而不是观点，来回答「概率是多少」的开源 Skill。**
+**给 AI Agent 用的预测市场与宏观分析 Skill。结合 24 路金融数据，对照 Polymarket、Kalshi 的赔率与债券、期货市场的定价。**
 
 [![Tests (CI)](https://github.com/komako-workshop/digital-oracle/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/komako-workshop/digital-oracle/actions/workflows/ci.yml)
 [![Nightly Live Sources](https://github.com/komako-workshop/digital-oracle/actions/workflows/live-smoke.yml/badge.svg?branch=main)](https://github.com/komako-workshop/digital-oracle/actions/workflows/live-smoke.yml)
@@ -16,17 +16,11 @@
 [![API keys](https://img.shields.io/badge/API%20Key-不需要-brightgreen.svg)](#数据源一览)
 [![Works with](https://img.shields.io/badge/适用于-Claude%20Code%20%7C%20Cursor%20%7C%20Codex%20%7C%20OpenClaw%20%7C%20Gemini%20CLI-8A2BE2.svg)](#安装)
 
-> 市场是有效的。价格包含了所有公开信息。读价格，就是读市场共识。
+[在线提问](https://oracle.komako.me/) · [看一份美国衰退概率的示例报告](#输出示例)
 
-我们生活在一个噪音泛滥的时代：有人说房价要崩，有人说黄金要上天，有人说明天就打仗。这些观点顺应的是情绪，不是数据。
+> Polymarket 和 Kalshi 给美国明年衰退开出了多高的赔率？两个合约对衰退的定义一样吗？过去 30 天赔率怎么变，信用利差也在走高吗？
 
-交易数据不一样。一个人要把自己的钱押在某个结果上时，会比发一条短视频认真得多。**所有公开信息都已经被价格消化了。**
-
-问你的 Agent「美国明年会衰退吗」，多数 Agent 会去总结新闻。Digital Oracle 让它去读人们**花了真金白银**表达的判断：预测市场合约、国债收益率曲线、期货持仓、期权偏度、内部人申报、信用利差与波动率。Agent 自己挑出最直接给这个问题定价的那几个市场，并行拉取，推演它们为什么会分歧，然后输出一份报告：隐含概率、带日期的证据，以及什么情况下这个判断会被证伪。
-
-模型引用的每个数字都先由代码算好：每个信号以一张**信号卡**的形式交给模型，数值、数据日期、7 日与 30 日变化、方向都已确定，模型只负责解读，不负责做算术。
-
-不看新闻，不引分析师观点，不需要任何 API Key。
+Agent 先核对合约的截止日和结算规则，再比较价格。信号卡会列出数据日期，有历史数据时由 Python 计算变化。报告标明哪些读数已过期、市场之间有哪些分歧、哪些证据会改变判断。对成交稀少的合约，即使报价很新，也要谨慎解读。
 
 ## 安装
 
@@ -60,6 +54,11 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 **前置依赖：** Python 3.10+。24 个数据源里有 22 个只用标准库，信号卡、主题快照和命令行也都只用标准库。`YahooPriceProvider` 的价格历史与 `YFinanceProvider` 的期权链需要一个额外的包，skill 会用 [`uv`](https://docs.astral.sh/uv/) 临时提供（`uv run --no-project --with yfinance …`，`--no-project` 让 `uv` 不在 skill 目录里建 `.venv`），直接 `pip install yfinance` 也可以。
 
 不通过 Agent、只想要 Python 包和 `digital-oracle` 命令？见 [Python 包与命令行](#python-包与命令行)。
+
+## v1.2.2 更新
+
+- Polymarket 历史概率改用 Data API v2。旧接口返回 HTTP 410 时请升级，Python 参数 `fidelity` 仍按分钟填写。
+- Hyperliquid 资金费率查询支持 `kPEPE` 等大小写混合的合约代码（[#3](https://github.com/komako-workshop/digital-oracle/pull/3)）。
 
 ## v1.2.0 新增了什么
 

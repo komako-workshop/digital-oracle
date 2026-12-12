@@ -6,7 +6,7 @@
   </a>
 </p>
 
-**An Agent Skill that answers "what are the odds?" from market prices instead of opinions.**
+**A prediction market and macro forecasting skill for AI agents. Compare Polymarket and Kalshi odds with signals from 24 financial data sources.**
 
 [![Tests (CI)](https://github.com/komako-workshop/digital-oracle/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/komako-workshop/digital-oracle/actions/workflows/ci.yml)
 [![Nightly Live Sources](https://github.com/komako-workshop/digital-oracle/actions/workflows/live-smoke.yml/badge.svg?branch=main)](https://github.com/komako-workshop/digital-oracle/actions/workflows/live-smoke.yml)
@@ -16,13 +16,11 @@
 [![API keys](https://img.shields.io/badge/API%20keys-none-brightgreen.svg)](#provider-matrix)
 [![Works with](https://img.shields.io/badge/works%20with-Claude%20Code%20%7C%20Cursor%20%7C%20Codex%20%7C%20OpenClaw%20%7C%20Gemini%20CLI-8A2BE2.svg)](#install)
 
-> Markets are efficient. Price contains all public information. Reading price = reading market consensus.
+**Try it** · [Ask a question in your browser](https://oracle.komako.me/) · [Read a sample recession report](#example-output)
 
-Ask your agent *"Will the US enter a recession next year?"* and most will summarise the news. Digital Oracle makes it read what people have **paid** to believe: prediction-market contracts, the yield curve, futures positioning, options skew, insider filings, credit and volatility. The agent picks the handful of markets that price the question most directly, fetches them in parallel, reasons through where they disagree, and returns a report with an implied probability, the dated evidence behind it and the conditions that would prove it wrong.
+> What odds do Polymarket and Kalshi give a US recession next year? Do their contracts define a recession the same way? Show how the odds moved in the past 30 days and compare them with credit spreads.
 
-Every number the model quotes is computed in code first: each signal arrives as a **signal card** with its value, data date, 7- and 30-day change and direction already worked out, so the model interprets figures instead of doing arithmetic on them.
-
-No news. No analyst opinions. No API keys.
+Digital Oracle checks the deadlines and settlement rules before comparing prices. Your agent gets dated signal cards with changes calculated in Python where history is available. It flags stale readings, explains disagreements and tells you what would change its assessment. Thin markets can mislead, even when the quote is fresh.
 
 ## Install
 
@@ -56,6 +54,11 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 **Requirements:** Python 3.10+. Twenty-two of the twenty-four providers — and all signal cards, topic snapshots and the CLI — run on the standard library alone. Price history through `YahooPriceProvider` and options chains through `YFinanceProvider` need one package — the skill uses [`uv`](https://docs.astral.sh/uv/) to supply it on the fly (`uv run --no-project --with yfinance …`, where `--no-project` stops `uv` from building a `.venv` inside the skill folder); `pip install yfinance` works too.
 
 Want the Python package and the `digital-oracle` command without an agent? See [Python package & CLI](#python-package--cli).
+
+## What's new in v1.2.2
+
+- Polymarket probability history now uses Data API v2. Upgrade if the retired history endpoint returns HTTP 410. The Python call still accepts `fidelity` in minutes.
+- Hyperliquid funding lookups now handle mixed-case symbols such as `kPEPE` ([#3](https://github.com/komako-workshop/digital-oracle/pull/3)).
 
 ## What's new in v1.2.0
 
