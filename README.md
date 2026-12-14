@@ -16,9 +16,9 @@
 [![API keys](https://img.shields.io/badge/API%20keys-none-brightgreen.svg)](#provider-matrix)
 [![Works with](https://img.shields.io/badge/works%20with-Claude%20Code%20%7C%20Cursor%20%7C%20Codex%20%7C%20OpenClaw%20%7C%20Gemini%20CLI-8A2BE2.svg)](#install)
 
-**Try it** · [Ask a question in your browser](https://oracle.komako.me/) · [Read a sample recession report](#example-output)
+**Try it** · [Ask a question in your browser](https://oracle.komako.me/) · [Compare Polymarket and Kalshi recession contracts](#example-output)
 
-> What odds do Polymarket and Kalshi give a US recession next year? Do their contracts define a recession the same way? Show how the odds moved in the past 30 days and compare them with credit spreads.
+> Compare US recession contracts on Polymarket and Kalshi. Show the settlement rules, give an example where the outcomes differ, and check high-yield credit spreads for signs of stress.
 
 Digital Oracle checks the deadlines and settlement rules before comparing prices. Your agent gets dated signal cards with changes calculated in Python where history is available. It flags stale readings, explains disagreements and tells you what would change its assessment. Thin markets can mislead, even when the quote is fresh.
 
@@ -94,52 +94,52 @@ If a market is pricing the outcome, the skill can read the price.
 
 ## Example output
 
-Abridged from a real run on 2026-12-09 — every figure was fetched live by the providers below. Yours will differ.
+### Why did Polymarket and Kalshi price US recession risk 5.5 percentage points apart?
 
-```markdown
-# Will the US enter a recession in 2027?
+On December 9, 2026, the Kalshi midpoint was **27%** and Polymarket quoted **32.5%**. The contracts cover different periods and use different tests. Combining the quotes into a probability range for a recession starting in 2027 would be misleading.
 
-## Bottom line
-Markets put a **27–33% chance** on a US recession starting in 2027 (quoted: Kalshi 27%, Polymarket 32.5%)
-and almost none on 2026 (1.5%). Risk appetite is falling, but neither the curve nor credit says a
-downturn is close.
+The readings come from a December 9 report. We checked the rules and revised the interpretation on December 14. Each contract links to the exchange's current terms.
 
-## Evidence
-| Signal | Reading | As of | Fresh | Tier | What it prices |
+| Contract | What qualifies for a Yes |
+|---|---|
+| [Kalshi KXRECSSNBER-27](https://api.elections.kalshi.com/trade-api/v2/markets/KXRECSSNBER-27) | Two consecutive quarters of negative annualized US real GDP growth from Q4 2026 through Q4 2027. Kalshi uses the Bureau of Economic Analysis (BEA) advance estimate for each quarter. Q4 2026 and Q1 2027 count as a pair. |
+| [Polymarket US recession by end of 2027](https://gamma-api.polymarket.com/markets/slug/us-recession-by-end-of-2027-20260807185409760) | Two consecutive quarters of negative US real GDP growth from Q2 2025 through Q4 2027. The previous quarter can use the latest revision available at the time. A Yes also follows if the National Bureau of Economic Research (NBER) announces by the BEA’s Q4 2027 advance release that a US recession occurred at any point in 2025, 2026 or 2027. |
+
+**Suppose the NBER announces a 2027 recession by the deadline, but no two consecutive BEA advance estimates in Kalshi's window show a contraction.** Polymarket settles Yes and Kalshi settles No. The rules explain how outcomes can diverge. The prices alone cannot tell us how much of the gap came from those rules.
+
+### Evidence
+
+Freshness is relative to December 9, 2026. Changes use percentage points (pp) or basis points (bp).
+
+| Signal | Reading | As of | Fresh | Tier | Interpretation |
 |--------|---------|-------|-------|------|----------------|
-| Kalshi `KXRECSSNBER` "Recession in 2027?" | 27% (bid 26 / ask 28), 1.26M contracts | 2026-12-09 | ✅ | 1 | The deepest book on the question: a real minority risk |
-| Polymarket "US recession by end of 2027?" | 32.5%, 7d −2.00pp, 30d +5.00pp | 2026-12-09 | ✅ thin (USD 68.8K) | 1 | Same direction; indicative only |
-| Kalshi "Recession in 2026?" | 1.5%, flat | 2026-12-09 | ✅ | 1 | Nobody is paying for an imminent downturn |
-| Fed funds futures, June 2027 | 4.67%, +78 bp vs EFFR 3.89% = 3.1 hikes priced | 2026-12-09 | ✅ | 1 | The rates market prices tightening, not rescue cuts |
-| High-yield OAS | 3.60%, 7d +0.09pp, rising | 2026-12-08 | ✅ | 1 | Credit is widening from a low base; not stressed |
-| 10Y − 2Y spread | 0.18pp, 30d −0.17pp, falling | 2026-12-08 | ✅ | 2 | Flattening, not inverted |
-| VIX / VIX3M | 0.957x, rising (VIX 21.83) | 2026-12-08 | ✅ | 2 | Still contango: more hedging, no panic |
-| S&P 500 futures, leveraged funds net | −248,360 contracts, 7d −15,923, falling | 2026-12-01 | ✅ weekly | 2 | Fast money adding shorts against asset managers at +931,356 |
-| Copper / gold ratio (x1000) | 1.48x, falling | 2026-12-09 | ✅ | 2 | The growth metal is losing to the fear metal |
-| Sahm rule | −0.03pp, flat | 2026-11-01 | ✅ monthly | 3 | The labour market has not triggered (threshold 0.50) |
+| Kalshi `KXRECSSNBER-27` "Recession in 2027?" | 27% (bid 26 / ask 28), 1.26M contracts | 2026-12-09 | ✅ | 1 | Two consecutive declines in real GDP on first release |
+| Polymarket "US recession by end of 2027?" | 32.5%, 7d −2.00pp, 30d +5.00pp | 2026-12-09 | ✅ thin (USD 68.8K) | 1 | Longer window and an additional NBER condition |
+| Kalshi "Recession in 2026?" | 1.5%, flat | 2026-12-09 | ✅ | 1 | Separate 2026 contract |
+| Fed funds futures, June 2027 | 4.67%, +78 bp vs EFFR 3.89% = 3.1 hikes priced | 2026-12-09 | ✅ | 1 | Implied rate above the prevailing effective rate |
+| High-yield OAS | 3.60%, 7d +0.09pp, rising | 2026-12-08 | ✅ | 1 | Credit spreads widened 9 basis points in a week |
+| 10Y − 2Y spread | 0.18pp, 30d −0.17pp, falling | 2026-12-08 | ✅ | 2 | Flatter curve, still positive |
+| VIX / VIX3M | 0.957x, rising (VIX 21.83) | 2026-12-08 | ✅ | 2 | Near-term volatility below three-month volatility |
+| S&P 500 futures, leveraged funds net | −248,360 contracts, 7d −15,923, falling | 2026-12-01 | ✅ weekly | 2 | Leveraged funds added to net shorts |
+| Copper / gold ratio (x1000) | 1.48x, falling | 2026-12-09 | ✅ | 2 | Copper weakened relative to gold |
+| Sahm rule | −0.03pp, flat | 2026-11-01 | ✅ monthly | 3 | Below the 0.50 percentage point threshold |
 
-## Key divergences
-- **Recession odds vs the Fed path.** A third of the prediction market sees a 2027 recession, yet futures
-  price three hikes by mid-2027. Both hold only if the feared recession is one the Fed causes: the market
-  is pricing an inflation fight, not a growth collapse that brings cuts. Futures are the far deeper
-  market, so the hikes are the anchor and the recession contracts are the tail.
-- **Risk assets vs credit.** Copper/gold, the VIX and leveraged-fund shorts all turned defensive in the
-  same month while high-yield spreads stayed near 3.60%. That is a positioning scare, not a credit event.
+Sources for the December 9 report include Kalshi, Polymarket, CBOT fed funds futures, FRED, Cboe, CFTC and Yahoo Finance.
 
-## Falsification triggers
-| Watch | Now | Trigger | If it hits |
-|-------|-----|---------|------------|
-| High-yield OAS | 3.60% | above 5.00% | Credit confirms the slowdown: odds reprice well above 33% |
-| VIX / VIX3M | 0.957x | above 1.02x (backwardation) | Hedging has turned into acute stress |
-| Fed funds futures, June 2027 | 3.1 hikes priced | cuts priced instead | The fear has switched from inflation to growth |
-| Kalshi "Recession in 2027?" | 27% | below 15% | The call is too high: the tail is being unwound |
+### Key divergences
 
-## Gaps and caveats
-- Polymarket's 2027 contract has traded only USD 68.8K: indicative.
-- CFTC positioning is as of Tuesday 2026-12-01 and predates this week's moves.
+High-yield spreads widened 9 basis points in the week to December 8. The Polymarket quote fell 2 percentage points in the week to December 9. The two windows differ by a day, so the data cannot establish which market moved first. With only $68,800 traded on Polymarket, liquidity could also affect short-term moves. The December 1 CFTC positions predate that week.
 
-*Sources: Kalshi, Polymarket, CBOT fed funds futures, FRED, Cboe, CFTC, Yahoo Finance. Fetched 2026-12-09.*
-```
+### Falsification triggers
+
+These thresholds prompt a review of the analysis. The contracts settle under the rules above.
+
+| Watch | At the time | Review trigger | What to check next |
+|---|---|---|---|
+| High-yield OAS | 3.60% | Above 5.00% | Has credit stress spread across sectors? |
+| VIX / VIX3M | 0.957 | Above 1.02 | Does demand for near-term hedging persist? |
+| June 2027 fed funds futures | About 3.1 hikes priced | Cuts priced instead | Do inflation or labor data explain the change? |
+| Kalshi 2027 contract | 27% | Below 15% | Check recent trades, bid–ask spreads and GDP advance estimates. |
 
 ## Signal cards
 
