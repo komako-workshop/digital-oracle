@@ -103,7 +103,7 @@ exists.
 | Argument | Type | Notes |
 |---|---|---|
 | `action` | string | `status` (default), `metrics`, `series` or `books` |
-| `metric_id` | string | `series`: the metric to read. `metrics`: an optional substring filter |
+| `metric_id` | string | `series`: the metric to read. `metrics`: an optional substring filter on the id and, where the store has them, the label, category and source |
 | `market_id` | string | `books`: the market to read. Omit it to list the markets on record |
 | `days` | number | How far back to read (default 30) |
 | `limit` | integer | Most points or rows to return (default 200). A longer series is thinned evenly, and the result says so |

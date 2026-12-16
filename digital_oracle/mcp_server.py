@@ -574,7 +574,8 @@ class OracleTools:
                                 "type": "string", "enum": ["status", "metrics", "series", "books"],
                                 "default": "status",
                             },
-                            "metric_id": {"type": "string", "description": "For series; for metrics, a substring filter."},
+                            "metric_id": {"type": "string", "description": "For series; for metrics, a substring filter "
+                                                                         "on id, label, category and source."},
                             "market_id": {"type": "string", "description": "For books: one market's rows."},
                             "days": {"type": "number", "minimum": 0.01, "maximum": 3650, "default": 30},
                             "limit": {

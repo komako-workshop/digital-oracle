@@ -18,6 +18,9 @@ their columns, and picks the id / time / value columns from a list of likely
 names (``metric_id``, ``ts``, ``value`` …), so a collector whose schema
 differs slightly, or grows a column later, keeps working. A table that keeps
 no time of its own but points at a run (``run_id``) is dated through ``runs``.
+The time a row was collected (``ts_utc``) always wins over the date its source
+stamped on the reading (``as_of``): the latter is empty for derived metrics
+and comes in whatever precision each source publishes.
 When a table or a column it needs is missing it says which, instead of
 guessing.
 """
@@ -39,10 +42,13 @@ BOOKS_TABLE = "prediction_books"
 #: Likely column names, most specific first.
 _METRIC_COLUMNS = ("metric_id", "metric", "series_id", "card_id", "signal_id", "series", "name", "key")
 _MARKET_COLUMNS = ("market_id", "market", "ticker", "market_ticker", "slug", "condition_id", "token_id", "contract_id")
-_TIME_COLUMNS = ("ts", "observed_at", "captured_at", "collected_at", "fetched_at", "recorded_at", "run_at",
-                 "started_at", "created_at", "timestamp", "time", "as_of", "date")
+_TIME_COLUMNS = ("ts", "ts_utc", "observed_at", "captured_at", "collected_at", "fetched_at", "recorded_at",
+                 "run_at", "started_at", "created_at", "timestamp", "time", "as_of", "date")
 _VALUE_COLUMNS = ("value", "latest", "val", "price", "close", "reading")
 _TITLE_COLUMNS = ("title", "question", "name", "label", "description")
+_LABEL_COLUMNS = ("label", "title", "description")
+_CATEGORY_COLUMNS = ("category", "topic", "group")
+_ODDS_COLUMNS = ("yes_prob", "probability", "prob", "yes_price", "mid", "price")
 _VENUE_COLUMNS = ("venue", "source", "provider", "exchange")
 _UNIT_COLUMNS = ("unit", "units")
 _RUN_LINK_COLUMNS = ("run_id", "run")
@@ -220,7 +226,12 @@ class HistoryStore:
                 raise HistoryError(
                     f"{SERIES_TABLE} has no metric id column", hint="columns: " + ", ".join(columns)
                 )
-            value, unit = _pick(columns, _VALUE_COLUMNS), _pick(columns, _UNIT_COLUMNS)
+            # What each metric is, read off its newest row: the value, then the words that describe it.
+            newest_columns = [(name, column) for name, column in (
+                ("latest", _pick(columns, _VALUE_COLUMNS)), ("unit", _pick(columns, _UNIT_COLUMNS)),
+                ("label", _pick(columns, _LABEL_COLUMNS)), ("category", _pick(columns, _CATEGORY_COLUMNS)),
+                ("source", _pick(columns, _VENUE_COLUMNS)),
+            ) if column and column != metric]
             select = [f"p.{_quote(metric)}", "COUNT(*)"]
             names = ["metric_id", "points"]
             if time_sql:
@@ -228,9 +239,11 @@ class HistoryStore:
                 names += ["first", "last"]
             where, arguments = "", []
             if contains:
-                where = f" WHERE p.{_quote(metric)} LIKE ? ESCAPE '\\'"
+                # The filter reads the id and its description, so "gold" finds AU9999 filed under china_gold.
+                searched = [metric] + [column for name, column in newest_columns if name in ("label", "category", "source")]
+                where = " WHERE " + " OR ".join(f"p.{_quote(column)} LIKE ? ESCAPE '\\'" for column in searched)
                 escaped = contains.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                arguments.append(f"%{escaped}%")
+                arguments += [f"%{escaped}%"] * len(searched)
             rows = connection.execute(
                 f"SELECT {', '.join(select)} FROM {source}{where} "
                 f"GROUP BY p.{_quote(metric)} ORDER BY p.{_quote(metric)} LIMIT ?",
@@ -239,17 +252,15 @@ class HistoryStore:
             listed: list[dict[str, Any]] = []
             for row in rows:
                 item = {name: _cell(cell) for name, cell in zip(names, row)}
-                if value and time_sql:
-                    extra = [f"p.{_quote(value)}"] + ([f"p.{_quote(unit)}"] if unit else [])
+                if newest_columns and newest_columns[0][0] == "latest" and time_sql:
                     newest = connection.execute(
-                        f"SELECT {', '.join(extra)} FROM {source} WHERE p.{_quote(metric)} = ? "
-                        f"ORDER BY {time_sql} DESC LIMIT 1",
+                        f"SELECT {', '.join('p.' + _quote(column) for _, column in newest_columns)} "
+                        f"FROM {source} WHERE p.{_quote(metric)} = ? ORDER BY {time_sql} DESC LIMIT 1",
                         (row[0],),
                     ).fetchone()
-                    if newest is not None:
-                        item["latest"] = _cell(newest[0])
-                        if unit and newest[1]:
-                            item["unit"] = newest[1]
+                    for (name, _), cell in zip(newest_columns, newest or ()):
+                        if name == "latest" or cell not in (None, ""):
+                            item[name] = _cell(cell)
                 listed.append(item)
         finally:
             connection.close()
@@ -273,14 +284,17 @@ class HistoryStore:
                     f"{SERIES_TABLE} lacks a metric, time or value column", hint="columns: " + ", ".join(columns)
                 )
             unit = _pick(columns, _UNIT_COLUMNS)
+            label = _pick([column for column in columns if column != metric], _LABEL_COLUMNS)
             floor = self._time_floor(connection, source, time_sql, days)
             where, arguments = f"p.{_quote(metric)} = ?", [metric_id]
             if floor is not None:
                 where += f" AND {time_sql} >= ?"
                 arguments.append(floor)
+            # Always four columns, so the positions below hold whatever the table has.
             rows = connection.execute(
-                f"SELECT {time_sql}, p.{_quote(value)}"
-                + (f", p.{_quote(unit)}" if unit else "")
+                f"SELECT {time_sql}, p.{_quote(value)}, "
+                + (f"p.{_quote(unit)}" if unit else "NULL") + ", "
+                + (f"p.{_quote(label)}" if label else "NULL")
                 + f" FROM {source} WHERE {where} ORDER BY {time_sql} DESC LIMIT ?",
                 [*arguments, MAX_POINTS + 1],
             ).fetchall()
@@ -302,9 +316,12 @@ class HistoryStore:
             "points_total": len(points),
             "points": shown,
         }
-        unit_text = next((row[2] for row in reversed(rows) if row[2]), "") if unit else ""
+        unit_text = next((row[2] for row in reversed(rows) if row[2]), "")
         if unit_text:
             result["unit"] = unit_text
+        label_text = next((row[3] for row in reversed(rows) if row[3]), "")
+        if label_text:
+            result["label"] = _cell(label_text)
         numbers = [point[1] for point in points if isinstance(point[1], (int, float))]
         if numbers:
             result.update(first=numbers[0], last=numbers[-1], low=min(numbers), high=max(numbers))
@@ -339,11 +356,17 @@ class HistoryStore:
             if not market_id:
                 extras = [column for column in (_pick(columns, _VENUE_COLUMNS), _pick(columns, _TITLE_COLUMNS))
                           if column and column != market]
-                select = [f"p.{_quote(market)}", "COUNT(*)"] + [f"MAX(p.{_quote(column)})" for column in extras]
-                names = ["market_id", "rows", *extras]
                 if time_sql:
+                    # With one MAX() in the query SQLite reads the bare columns off the row that holds
+                    # it: each market is described, and priced, by its newest row.
+                    odds = _pick(columns, _ODDS_COLUMNS)
+                    extras += [odds] if odds and odds not in (market, *extras) else []
+                    select = [f"p.{_quote(market)}", "COUNT(*)"] + [f"p.{_quote(column)}" for column in extras]
                     select.append(f"MAX({time_sql})")
-                    names.append("last")
+                    names = ["market_id", "rows", *extras, "last"]
+                else:
+                    select = [f"p.{_quote(market)}", "COUNT(*)"] + [f"MAX(p.{_quote(column)})" for column in extras]
+                    names = ["market_id", "rows", *extras]
                 rows = connection.execute(
                     f"SELECT {', '.join(select)} FROM {source} GROUP BY p.{_quote(market)} "
                     f"ORDER BY COUNT(*) DESC, p.{_quote(market)} LIMIT ?",
