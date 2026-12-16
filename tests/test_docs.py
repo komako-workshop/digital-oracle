@@ -11,6 +11,7 @@ import ast
 import builtins
 import dataclasses
 import inspect
+import json
 import re
 import sys
 import unittest
@@ -28,15 +29,19 @@ if str(ROOT) not in sys.path:
 
 import digital_oracle
 from digital_oracle import cards as cards_module
+from digital_oracle import mcp_server as mcp_module
 from digital_oracle import signals as signals_module
 from digital_oracle import snapshots as snapshots_module
 from digital_oracle.providers.base import SignalProvider
 
-DOCS = ("SKILL.md", "README.md", "README.zh-CN.md", "references/providers.md", "references/symbols.md")
+DOCS = (
+    "SKILL.md", "README.md", "README.zh-CN.md",
+    "references/providers.md", "references/symbols.md", "references/mcp.md",
+)
 PYTHON_BLOCK = re.compile(r"```python\n(.*?)```", re.DOTALL)
 RELATIVE_LINK = re.compile(r"\]\((?!https?://|#|mailto:)([^)#]+)(?:#[^)]*)?\)")
 
-#: The twenty-four providers the docs count. CMEFedWatchProvider (blocked
+#: The thirty-four providers the docs count. CMEFedWatchProvider (blocked
 #: upstream; FedFundsFuturesProvider is the working replacement) and
 #: StooqProvider (legacy alias) exist but are deliberately not counted.
 WORKING_PROVIDERS = {
@@ -65,6 +70,17 @@ WORKING_PROVIDERS = {
     "ChinaMacroProvider",
     "FinraProvider",
     "FedFundsFuturesProvider",
+    # v2.0.0: real-world prices
+    "OpenRouterProvider",
+    "GpuCloudProvider",
+    "CryptoOiProvider",
+    "DefiYieldsProvider",
+    "BtcMiningProvider",
+    "SgeGoldProvider",
+    "ChinaFuturesProvider",
+    "RealAssetsProvider",
+    "ZillowProvider",
+    "ForecastCrowdProvider",
 }
 UNCOUNTED_PROVIDERS = {"CMEFedWatchProvider", "StooqProvider"}
 #: The only providers that need a third-party package.
@@ -87,15 +103,17 @@ REPO_SLUG = "komako-workshop/digital-oracle"
 #: Counts that were true in an earlier release. Each pattern is narrow on
 #: purpose: "10 new providers" or "14 → 24" must not trip it.
 STALE_COUNT_PATTERNS = (
-    r"(?<!\d)1[2-5] (?:data |working )?(?:providers|sources)\b",   # "14 providers", "14 data sources"
-    r"(?<!\d)1[2-5] ?个(?:数据源|来源| ?[Pp]rovider)",                # "14 个数据源"
-    r"(?i)\b(?:twelve|thirteen|fourteen|fifteen) (?:data |working )?(?:providers|sources)\b",
-    r"(?i)\bof the (?:twelve|thirteen|fourteen|fifteen)\b",         # "Twelve of the fourteen providers"
-    r"(?i)\bother (?:eleven|twelve|thirteen)\b",                    # "the other twelve use only stdlib"
-    r"(?<!\d)1[0-3] of (?:the )?1[2-5]\b",                          # "12 of 14", "12 of the 14"
-    r"(?i)\ball 1[2-5]\b",                                          # "All 14 providers"
-    r"1[2-5] 个数据源里",                                             # "14 个数据源里有 12 个"
-    r"(?:data%20providers|数据源)-1[2-5]\b",                         # shields.io badges
+    r"(?<!\d)(?:1[2-5]|24) (?:data |working )?(?:providers|sources)\b",   # "14 providers", "24 data sources"
+    r"(?<!\d)(?:1[2-5]|24) ?个(?:数据源|来源| ?[Pp]rovider)",                # "14 个数据源"
+    r"(?i)\b(?:twelve|thirteen|fourteen|fifteen|twenty-four) (?:data |working )?(?:providers|sources)\b",
+    r"(?i)\bof the (?:twelve|thirteen|fourteen|fifteen|twenty-four)\b",   # "Twelve of the fourteen providers"
+    r"(?i)\bother (?:eleven|twelve|thirteen|twenty-two)\b",               # "the other twelve use only stdlib"
+    r"(?<!\d)1[0-3] of (?:the )?1[2-5]\b",                                # "12 of 14", "12 of the 14"
+    r"(?<!\d)22 of (?:the )?24\b",                                        # "22 of 24"
+    r"(?i)\ball (?:1[2-5]|24)\b",                                         # "All 14 providers"
+    r"(?:1[2-5]|24) 个数据源里",                                             # "14 个数据源里有 12 个"
+    r"(?:data%20providers|数据源)-(?:1[2-5]|24)\b",                         # shields.io badges
+    r"(?i)(?<!\d)24-source\b",                                            # "The 24-Source Signal Atlas"
 )
 
 
@@ -154,6 +172,7 @@ def code_vocabulary() -> set[str]:
         if inspect.isclass(owner) and dataclasses.is_dataclass(owner):
             names.update(field.name for field in dataclasses.fields(owner))
     names.update(topic.id for topic in digital_oracle.list_topics())
+    names.update(mcp_module.tool_names())  # what an agent calls when the oracle is connected over MCP
     return names
 
 
@@ -303,7 +322,7 @@ class ProviderCoverageTests(unittest.TestCase):
                     self.assertIn(provider, text)
 
     def test_provider_tables_have_one_row_per_working_provider(self) -> None:
-        self.assertEqual(PROVIDER_COUNT, 24)
+        self.assertEqual(PROVIDER_COUNT, 34)
         for name in ("README.md", "README.zh-CN.md"):
             rows = [match.group(1) for match in PROVIDER_ROW.finditer(read(name))]
             with self.subTest(doc=name):
@@ -349,19 +368,33 @@ class ProviderCoverageTests(unittest.TestCase):
             "badge/数据源-14-orange.svg",
             "pulls from 14 data sources",
             "13 providers",
-        )
-        fresh = (
+            # v1.2 wording, stale since v2.0
             "Twenty-four providers, all free",
             "Twenty-two of the twenty-four providers run on the standard library alone",
             "22 of 24 providers are pure stdlib",
             "**All 24 providers:**",
             "24 个数据源里有 22 个只用标准库",
-            "Ten new providers (14 → 24)",
-            "10 new providers",
             "badge/data%20providers-24-orange.svg",
+            "badge/数据源-24-orange.svg",
+            "## The 24-Source Signal Atlas",
+            "the other twenty-two use only the standard library",
+        )
+        fresh = (
+            "Thirty-four providers, all free",
+            "Thirty-two of the thirty-four providers run on the standard library alone",
+            "32 of 34 providers are pure stdlib",
+            "**All 34 providers:**",
+            "34 个数据源里有 32 个只用标准库",
+            "Ten new providers (14 → 24)",
+            "Ten new providers (24 → 34)",
+            "10 new providers",
+            "badge/data%20providers-34-orange.svg",
+            "## The 34-Source Signal Atlas",
             "12 signal groups, 5 derived cards",
             "n=14 offers",
             "114 sources",
+            "24x7 perps and 24h volume",
+            "124 providers",
         )
         def hits(text: str) -> bool:
             return any(re.search(pattern, text) for pattern in STALE_COUNT_PATTERNS)
@@ -380,7 +413,7 @@ class ProviderCoverageTests(unittest.TestCase):
         skill = read("SKILL.md")
         self.assertIn(f"All {PROVIDER_COUNT} providers", skill)
         self.assertRegex(skill, rf"\b{STDLIB_COUNT} of (?:the )?{PROVIDER_COUNT}\b")
-        self.assertRegex(read("references/providers.md"), rf"(?i)\b{STDLIB_COUNT}\b|twenty-two")
+        self.assertRegex(read("references/providers.md"), rf"(?i)\b{STDLIB_COUNT}\b|thirty-two")
 
     def test_no_track_record_feature_is_promised(self) -> None:
         """There is no Brier-score / track-record scoreboard; the docs must not imply one."""
@@ -391,7 +424,7 @@ class ProviderCoverageTests(unittest.TestCase):
 
 
 class SkillAtlasTests(unittest.TestCase):
-    """SKILL.md routes by a 24-row atlas; every row has to describe code that exists."""
+    """SKILL.md routes by a 34-row atlas; every row has to describe code that exists."""
 
     def test_atlas_has_exactly_one_row_per_working_provider(self) -> None:
         text = read("SKILL.md")
@@ -410,13 +443,16 @@ class SkillAtlasTests(unittest.TestCase):
 
     def test_tiers_follow_the_evidence_hierarchy(self) -> None:
         rows = atlas_rows()
-        for provider in ("BisProvider", "WorldBankProvider"):
+        for provider in ("BisProvider", "WorldBankProvider", "ZillowProvider", "ForecastCrowdProvider"):
             self.assertEqual(rows[provider][0], "T3", f"{provider} is a slow baseline")
         self.assertEqual(rows["WebSearchProvider"][0], "T4", "web text only verifies facts")
         for provider in ("PolymarketProvider", "KalshiProvider", "FedFundsFuturesProvider", "GpuSpotProvider",
-                         "HyperliquidProvider", "DefiLlamaProvider", "EdgarProvider", "YFinanceProvider"):
+                         "HyperliquidProvider", "DefiLlamaProvider", "EdgarProvider", "YFinanceProvider",
+                         "GpuCloudProvider", "OpenRouterProvider", "DefiYieldsProvider", "SgeGoldProvider",
+                         "ChinaFuturesProvider", "RealAssetsProvider"):
             self.assertEqual(rows[provider][0], "T1", f"{provider} is money on the line")
-        for provider in ("CftcCotProvider", "NyFedProvider", "FiscalDataProvider", "USTreasuryProvider"):
+        for provider in ("CftcCotProvider", "NyFedProvider", "FiscalDataProvider", "USTreasuryProvider",
+                         "BtcMiningProvider"):
             self.assertEqual(rows[provider][0], "T2", f"{provider} is structure and positioning")
         for tier in ("1 · Money on the line", "2 · Structure and positioning", "3 · Slow baselines", "4 · News and web"):
             self.assertIn(f"| **{tier}** |", read("SKILL.md"))
@@ -495,6 +531,22 @@ class SkillAtlasTests(unittest.TestCase):
             "FearGreedProvider": ("never count it as independent",),
             "WorldBankProvider": ("Never a timing signal",),
             "WebSearchProvider": ("never evidence",),
+            # v2.0: real-world prices
+            "GpuCloudProvider": ("List prices with no history", "`trend n/a`", "Report `n`", "`is_thin`", "`feed_stale`"),
+            "OpenRouterProvider": ("List prices with no history", "`trend n/a`", "`blended_usd_per_mtok`",
+                                   "weeks apart, never hours"),
+            "CryptoOiProvider": ("`trend n/a`", "HTTP 451", "`coverage_note`", "Binance geo-blocked (451), aggregated OKX+Bybit",
+                                 "never compare a partial total with a full one", "raises only when no venue answers"),
+            "DefiYieldsProvider": ("`apy_base`", "token incentives are excluded", "dated by the fetch"),
+            "BtcMiningProvider": ("read the 7-day average", "`trend n/a`", "an empty mempool, not a broken feed"),
+            "SgeGoldProvider": ("`trend n/a`", "`is_time_matched`", "`leg_gap_seconds`",
+                                "front-month futures, not London spot"),
+            "ChinaFuturesProvider": ("`trend n/a`", "main-continuous aliases", "`errors`", "never returned as a number",
+                                     "come back blank"),
+            "RealAssetsProvider": ("euros per MWh, not dollars", "not a volatility level", "raises `ValueError`",
+                                   "`yahoo_signal()`"),
+            "ZillowProvider": ("3 to 7 weeks old by design", "not seasonally adjusted", "never a timing signal"),
+            "ForecastCrowdProvider": ("never the anchor of a call", "`probability` is `None`", "not 0%", "`is_thin`"),
         }
         for provider, phrases in expectations.items():
             for phrase in phrases:
@@ -506,6 +558,23 @@ class SkillAtlasTests(unittest.TestCase):
         self.assertEqual(digital_oracle.GpuSpotQuote(
             model="H100", venue="akash", median=1.0, p25=None, p75=None, low=1.0, high=1.0, n=3,
             n_available=1, as_of="2026-12-09", note="").is_thin, True)
+        # v2.0 claims, pinned to the code that makes them true.
+        from digital_oracle.providers.crypto_oi import VenueFailure, VenueOpenInterest
+        from digital_oracle.providers.forecast_crowd import THIN_FORECASTERS
+        from digital_oracle.providers.sge_gold import MAX_LEG_GAP_SECONDS
+
+        okx = VenueOpenInterest("OKX", "BTC", "BTC-USDT-SWAP", 1.0, 1.0, 1.0, None, 8.0, "2026-12-09T00:00:00Z")
+        bybit = VenueOpenInterest("Bybit", "BTC", "BTCUSDT", 1.0, 1.0, 1.0, None, 8.0, "2026-12-09T00:00:00Z")
+        partial = digital_oracle.AggregatedOpenInterest(
+            "BTC", (okx, bybit), (VenueFailure("Binance", "geo-blocked (451)", 451),))
+        self.assertEqual(partial.coverage_note, "Binance geo-blocked (451), aggregated OKX+Bybit")
+        self.assertEqual(THIN_FORECASTERS, 20, "the atlas says: under 20 forecasters")
+        self.assertEqual(MAX_LEG_GAP_SECONDS, 30 * 60, "the atlas says: within 30 minutes")
+        self.assertEqual(set(digital_oracle.CHINA_MAIN_CONTRACTS), {"EC", "LC", "LH", "RB", "HC", "I", "JM", "CU", "SC"})
+        self.assertEqual(set(digital_oracle.REAL_ASSET_SYMBOLS), {"TTF=F", "BDRY", "SRUUF", "U-UN.TO", "^SKEW"})
+        from digital_oracle.providers.gpu_cloud import DEFAULT_CLOUD_MODELS
+
+        self.assertEqual(DEFAULT_CLOUD_MODELS, ("H100", "H200", "B200"))
 
     def test_blocked_and_legacy_providers_are_never_recommended(self) -> None:
         skill = read("SKILL.md")
@@ -555,7 +624,7 @@ class SkillContractTests(unittest.TestCase):
 
     def test_signal_factories_are_all_listed_and_all_real(self) -> None:
         expected = signal_factories()
-        self.assertEqual(len(expected), 22)
+        self.assertEqual(len(expected), 32)
         for name in ("SKILL.md", "references/providers.md"):
             mentioned = set(re.findall(r"`(?:sig\.)?(\w+_signal)\(", read(name)))
             with self.subTest(doc=name):
@@ -847,7 +916,7 @@ class CliAndTopicDocTests(unittest.TestCase):
 
     def test_readme_topic_tables_match_list_topics(self) -> None:
         expected = self.topic_ids()
-        self.assertEqual(len(expected), 8)
+        self.assertEqual(len(expected), 9)
         for name in ("README.md", "README.zh-CN.md"):
             with self.subTest(doc=name):
                 self.assertEqual(TOPIC_ROW.findall(read(name)), expected)
@@ -869,6 +938,168 @@ class CliAndTopicDocTests(unittest.TestCase):
                     self.assertIn(f"`{field}`", text)
 
 
+class McpDocTests(unittest.TestCase):
+    """The three ways in, and the MCP server the first two lead to."""
+
+    READMES = ("README.md", "README.zh-CN.md")
+    HOSTED_URL = "https://oracle.komako.me/mcp"
+    UVX = "uvx --from git+https://github.com/komako-workshop/digital-oracle digital-oracle mcp"
+    SKILL_INSTALL = "npx skills add komako-workshop/digital-oracle"
+    JSON_BLOCK = re.compile(r"```json\n(.*?)```", re.DOTALL)
+
+    def install_section(self, name: str) -> str:
+        text = read(name)
+        heading = "## Install\n" if name == "README.md" else "## 安装\n"
+        start = text.index(heading)
+        return text[start:text.index("\n## ", start + 1)]
+
+    def parser(self):
+        from digital_oracle import cli
+
+        return cli.build_parser()
+
+    def test_install_sections_offer_the_three_ways_in_order(self) -> None:
+        for name in self.READMES:
+            section = self.install_section(name)
+            with self.subTest(doc=name):
+                positions = [section.index(needle) for needle in (
+                    f"```text\n{self.HOSTED_URL}\n```",
+                    f"```bash\n{self.UVX}\n```",
+                    f"```bash\n{self.SKILL_INSTALL}\n```",
+                )]
+                self.assertEqual(positions, sorted(positions), "hosted MCP, then local MCP, then the skill")
+                self.assertEqual(len(re.findall(r"(?m)^### [123]\. ", section)), 3)
+
+    def test_hosted_endpoint_is_described_as_a_test_endpoint_opening_with_v2(self) -> None:
+        """The URL is not live until the release: the docs must not promise more than that."""
+        for name, phrases in (
+            ("README.md", ("Opening with v2.0", "free, rate-limited test endpoint")),
+            ("README.zh-CN.md", ("随 v2.0 开放", "免费、有限流的测试端点")),
+        ):
+            section = self.install_section(name)
+            for phrase in phrases:
+                with self.subTest(doc=name, phrase=phrase):
+                    self.assertIn(phrase, section)
+
+    def test_mcp_servers_json_is_valid_and_starts_the_real_command(self) -> None:
+        for name in self.READMES:
+            with self.subTest(doc=name):
+                blocks = [json.loads(block) for block in self.JSON_BLOCK.findall(self.install_section(name))]
+                configs = [block["mcpServers"] for block in blocks if "mcpServers" in block]
+                self.assertEqual(len(configs), 1, "one standard mcpServers block")
+                entry = configs[0]["digital-oracle"]
+                self.assertEqual([entry["command"], *entry["args"]], self.UVX.split())
+                # What uvx runs is `digital-oracle mcp`: the CLI must accept exactly that.
+                argv = entry["args"][entry["args"].index("digital-oracle") + 1:]
+                self.assertEqual(self.parser().parse_args(argv).command, "mcp")
+
+    def test_uvx_line_names_this_repository(self) -> None:
+        # PackagingTests pins the other half: the `digital-oracle` script and an empty dependency list.
+        self.assertIn(f"git+https://github.com/{REPO_SLUG} digital-oracle mcp", self.UVX)
+
+    def test_docs_name_every_tool_and_no_other(self) -> None:
+        tools = set(mcp_module.tool_names())
+        self.assertEqual(len(tools), 6)
+        for name in (*self.READMES, "references/mcp.md"):
+            text = read(name)
+            with self.subTest(doc=name):
+                self.assertEqual(set(re.findall(r"`(oracle_[a-z_]+)`", text)), tools)
+
+    def test_documented_tool_arguments_are_in_the_schemas(self) -> None:
+        """The reference's argument tables are read by agents and people alike: check them against tools/list."""
+        server = mcp_module.OracleMcpServer(mcp_module.ServerConfig(history_db=__file__))
+        schemas = {tool["name"]: tool["inputSchema"] for tool in server.tools.definitions()}
+        self.assertEqual(set(schemas), set(mcp_module.tool_names()))
+        reference = read("references/mcp.md")
+        sections = re.split(r"(?m)^### `(oracle_[a-z_]+)`\n", reference.split("\n## Command line")[0])[1:]
+        documented = dict(zip(sections[0::2], sections[1::2]))
+        self.assertEqual(set(documented), set(schemas))
+        for tool, body in documented.items():
+            arguments = set(re.findall(r"(?m)^\| `([a-z_]+)` \| ", body))
+            with self.subTest(tool=tool):
+                self.assertEqual(arguments, set(schemas[tool].get("properties", {})))
+                for required in schemas[tool].get("required", []):
+                    self.assertRegex(body, rf"(?m)^\| `{required}` \| [a-z]+, required")
+
+    def test_documented_mcp_flags_exist(self) -> None:
+        """Every `--flag` the MCP docs mention is a real flag, and every real flag is in the reference."""
+        from digital_oracle import cli
+
+        sub = cli.build_parser()._subparsers._group_actions[0].choices["mcp"]  # type: ignore[union-attr]
+        real = {option for action in sub._actions for option in action.option_strings if option.startswith("--")}
+        real.discard("--help")
+        reference = read("references/mcp.md")
+        self.assertEqual(set(re.findall(r"(?m)^\| `(--[a-z-]+)", reference)), real)
+        for name in self.READMES:
+            text = read(name)
+            start = text.index("## MCP Server\n" if name != "README.md" else "## MCP server\n")
+            section = text[start:text.index("\n## ", start + 1)]
+            with self.subTest(doc=name):
+                mentioned = set(re.findall(r"(?<![\w-])(--[a-z][a-z-]+)", section))
+                self.assertTrue(mentioned, "the section documents the serving flags")
+                self.assertLessEqual(mentioned, real)
+
+    def test_documented_mcp_commands_parse(self) -> None:
+        checked = 0
+        for name in (*self.READMES, "references/mcp.md"):
+            for block in BASH_BLOCK.findall(read(name)) + re.findall(r"```ini\n(.*?)```", read(name), re.DOTALL):
+                for line in block.splitlines():
+                    if " mcp" not in line or "digital-oracle mcp" not in line or line.startswith(("uvx", "claude")):
+                        continue
+                    command = line[line.index("digital-oracle mcp"):].split("#")[0].replace("'*'", "*")
+                    checked += 1
+                    with self.subTest(doc=name, command=command):
+                        args = self.parser().parse_args(command.split()[1:])
+                        self.assertEqual(args.command, "mcp")
+        self.assertGreaterEqual(checked, 8)
+
+    def test_documented_protocol_revisions_and_paths_are_the_served_ones(self) -> None:
+        for name in (*self.READMES, "references/mcp.md"):
+            text = read(name)
+            for version in mcp_module.SUPPORTED_PROTOCOL_VERSIONS:
+                with self.subTest(doc=name, version=version):
+                    self.assertIn(f"`{version}`", text)
+            for needle in (f"POST {mcp_module.MCP_PATH}", f"GET {mcp_module.HEALTH_PATH}"):
+                with self.subTest(doc=name, needle=needle):
+                    self.assertIn(needle, text)
+        self.assertTrue(self.HOSTED_URL.endswith(mcp_module.MCP_PATH))
+
+    def test_documented_usage_log_fields_are_the_written_ones(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "usage.jsonl")
+            mcp_module.UsageLog(path).record(
+                tool="oracle_signal", arguments={"provider": "fred"}, ok=True, duration_ms=1.0, address="203.0.113.9",
+            )
+            line = Path(path).read_text(encoding="utf-8")
+            written = list(json.loads(line))
+        self.assertNotIn("203.0.113.9", line)
+        example = json.loads(re.search(r"```json\n(\{\"ts\".*?)\n```", read("references/mcp.md")).group(1))
+        self.assertEqual(list(example), written)
+        for name in self.READMES:
+            with self.subTest(doc=name):
+                self.assertIn("、".join(f"`{key}`" for key in written) if name != "README.md"
+                              else ", ".join(f"`{key}`" for key in written), read(name))
+
+    def test_skill_points_at_the_mcp_tools_without_becoming_longer_than_its_budget(self) -> None:
+        skill = read("SKILL.md")
+        self.assertIn("python3 -m digital_oracle mcp", skill)
+        for tool in ("oracle_snapshot", "oracle_signal", "oracle_search_predictions"):
+            with self.subTest(tool=tool):
+                self.assertIn(f"`{tool}`", skill)
+
+    def test_docs_say_price_history_works_without_yfinance(self) -> None:
+        """v2.0 made yfinance optional for price history; a doc that still says "needs" is stale."""
+        for name in DOCS:
+            for line in read(name).splitlines():
+                if "YahooPriceProvider" in line:
+                    with self.subTest(doc=name, line=line[:80]):
+                        self.assertNotRegex(line, r"(?i)YahooPriceProvider[^.|]*\bneeds? `?yfinance|# needs yfinance")
+        self.assertIn("falls back", read("README.md"))
+        self.assertIn("自动改用", read("README.zh-CN.md"))
+
+
 class WorkflowTests(unittest.TestCase):
     CI = ".github/workflows/ci.yml"
     SMOKE = ".github/workflows/live-smoke.yml"
@@ -886,6 +1117,13 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(python=version):
                 self.assertIn(f'"{version}"', text)
         self.assertNotRegex(text, r"\$\{\{\s*secrets\.", "the offline suite needs no secrets")
+
+    def test_ci_starts_the_installed_mcp_server(self) -> None:
+        """A packaging slip that breaks `digital-oracle mcp` must fail CI, not a user's client."""
+        text = read(self.CI)
+        self.assertIn("| digital-oracle mcp |", text)
+        self.assertIn('"method":"initialize"', text)
+        self.assertIn('"method":"tools/list"', text)
 
     def test_live_smoke_is_scheduled_and_keeps_its_report(self) -> None:
         text = read(self.SMOKE)

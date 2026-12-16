@@ -1,6 +1,8 @@
 """Yahoo Finance options chain provider.
 
-Requires ``yfinance``: ``pip install yfinance``
+Requires ``yfinance``: ``pip install yfinance``. Importing this module never
+needs it; only building ``YFinanceProvider()`` does, and without the package
+that raises :class:`MissingDependencyError` with the install command.
 
 This provider fetches US equity options chains from Yahoo Finance and computes
 Black-Scholes Greeks using only the Python standard library (``math.erf``).
@@ -14,7 +16,35 @@ from datetime import date, datetime
 from typing import Any, Protocol, Sequence
 
 from ._coerce import _coerce_float, _coerce_int
-from .base import ProviderError, ProviderParseError, SignalProvider
+from .base import MissingDependencyError, ProviderError, ProviderParseError, SignalProvider
+
+#: The shortest fix for a missing ``yfinance``.
+YFINANCE_INSTALL_HINT = "pip install yfinance"
+
+#: What ``YFinanceProvider()`` raises (as :class:`MissingDependencyError`) without ``yfinance``.
+#: Options chains have no keyless standard-library source: Yahoo's options
+#: endpoint needs the cookie and crumb handshake that ``yfinance`` performs.
+YFINANCE_MISSING_MESSAGE = (
+    "yfinance is not installed, and options chains have no standard-library fallback. "
+    "Install it: pip install yfinance\n"
+    "(or run the script with:  uv run --no-project --with yfinance python3 <script.py>). "
+    "Every other provider works without it."
+)
+
+
+def yfinance_available() -> bool:
+    """True when ``yfinance`` can be imported (globally or from a repo-local ``.deps``)."""
+    import importlib.util
+    import os
+    import sys
+
+    deps = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, ".deps")
+    if os.path.isdir(deps) and deps not in sys.path:
+        sys.path.insert(0, deps)
+    try:
+        return importlib.util.find_spec("yfinance") is not None
+    except (ImportError, ValueError):
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -386,11 +416,9 @@ class _YFinanceFetcher:
         try:
             import yfinance  # type: ignore[import-untyped]
         except ImportError:
-            raise ImportError(
-                "yfinance is required for options chain analysis but is not installed.\n"
-                "Run the script with:  uv run --no-project --with yfinance python3 <script.py>\n"
-                "(or install it: pip install yfinance). See README for details."
-            )
+            raise MissingDependencyError(
+                YFINANCE_MISSING_MESSAGE, package="yfinance", install_hint=YFINANCE_INSTALL_HINT
+            ) from None
 
         self._yf = yfinance
 

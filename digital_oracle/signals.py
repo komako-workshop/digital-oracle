@@ -22,22 +22,32 @@ from .cards import SignalCard, format_value, make_card, series_card
 from .http import UrllibJsonClient
 from .providers._series import Observation
 from .providers._yahoo_chart import YahooChartSeries, fetch_chart
+from .providers.btc_mining import BtcMiningProvider
 from .providers.cboe import CboeProvider
 from .providers.cftc import TFF_MARKETS, CftcCotProvider, CftcCotQuery
+from .providers.china_futures import DEFAULT_CONTRACTS, ChinaFuturesProvider
 from .providers.china_macro import ChinaMacroProvider
+from .providers.crypto_oi import DEFAULT_COINS, CryptoOiProvider
+from .providers.defi_yields import DefiYieldsProvider
 from .providers.defillama import DefiLlamaProvider
 from .providers.edgar import EdgarProvider
 from .providers.fear_greed import FearGreedProvider
 from .providers.fed_funds import FedFundsFuturesProvider
 from .providers.finra import FinraProvider
 from .providers.fiscal_data import FiscalDataProvider
+from .providers.forecast_crowd import METACULUS_WITHHELD_NOTE, ForecastCrowdProvider
 from .providers.fred import FredProvider
+from .providers.gpu_cloud import DEFAULT_CLOUD_MODELS, GpuCloudProvider
 from .providers.gpu_spot import DEFAULT_MODELS, GpuSpotProvider
 from .providers.hyperliquid import HyperliquidProvider
 from .providers._coerce import _coerce_float
 from .providers.kalshi import KalshiMarket, KalshiMarketQuery, KalshiProvider
 from .providers.nyfed import NyFedProvider
+from .providers.openrouter import DEFAULT_PER_FAMILY, OpenRouterProvider
 from .providers.polymarket import PolymarketProvider
+from .providers.real_assets import RealAssetsProvider
+from .providers.sge_gold import SgeGoldProvider
+from .providers.zillow import ZillowProvider
 
 
 @dataclass
@@ -71,6 +81,17 @@ _PROVIDER_FACTORIES: dict[str, Callable[[], Any]] = {
     "polymarket": PolymarketProvider,
     "kalshi": KalshiProvider,
     "fear_greed": FearGreedProvider,
+    # v2.0: real-world prices
+    "openrouter": OpenRouterProvider,
+    "gpu_cloud": GpuCloudProvider,
+    "crypto_oi": CryptoOiProvider,
+    "defi_yields": DefiYieldsProvider,
+    "btc_mining": BtcMiningProvider,
+    "sge_gold": SgeGoldProvider,
+    "china_futures": ChinaFuturesProvider,
+    "real_assets": RealAssetsProvider,
+    "zillow": ZillowProvider,
+    "forecast_crowd": ForecastCrowdProvider,
 }
 
 
@@ -1027,30 +1048,573 @@ def fear_greed_signal() -> SignalFn:
     return run
 
 
+# ════════════════════════════════════════════════════════════════
+# v2.0 — real-world prices
+# ════════════════════════════════════════════════════════════════
+
+# ── AI: token prices and multi-cloud GPU rates ───────────────────
+
+
+def token_price_signal(*, per_family: int = DEFAULT_PER_FAMILY) -> SignalFn:
+    """Frontier LLM list prices per million tokens: median, floor and flagship tier."""
+
+    def run(sources: SignalSources) -> SignalOutput:
+        snapshot = sources.openrouter.get_token_prices(per_family=per_family)
+        output = SignalOutput()
+        sample = (
+            f"n={len(snapshot.models)} models from {len(snapshot.families)} labs "
+            f"(of {snapshot.priced_count} priced in a catalogue of {snapshot.catalog_size})"
+        )
+        live = "list price, no history: a level, not a trend"
+        median_in, median_out = snapshot.median_input, snapshot.median_output
+        output.add(
+            make_card(
+                "openrouter_frontier_median", "OpenRouter",
+                "Frontier LLM price, median blended (3:1 in:out)", snapshot.median_blended,
+                "USD/1M tok", snapshot.as_of, max_age_days=1,
+                context=_join(
+                    f"median input ${median_in:.2f} / output ${median_out:.2f} per 1M tokens"
+                    if median_in is not None and median_out is not None else "",
+                    sample, live,
+                ),
+                today=sources.today,
+            )
+        )
+        cheapest = snapshot.cheapest
+        if cheapest is not None:
+            output.add(
+                make_card(
+                    "openrouter_frontier_floor", "OpenRouter",
+                    "Frontier LLM price, cheapest blended (3:1 in:out)", cheapest.blended_usd_per_mtok,
+                    "USD/1M tok", snapshot.as_of, max_age_days=1,
+                    context=_join(
+                        f"{cheapest.model_id}: input ${cheapest.input_usd_per_mtok:.3f} / "
+                        f"output ${cheapest.output_usd_per_mtok:.3f} per 1M tokens",
+                        "the floor of the price war: where inference is a commodity", live,
+                    ),
+                    today=sources.today,
+                )
+            )
+        flagships = snapshot.flagships
+        if flagships:
+            output.add(
+                make_card(
+                    "openrouter_flagship_median", "OpenRouter",
+                    "Flagship LLM price, median blended across labs", snapshot.flagship_median_blended,
+                    "USD/1M tok", snapshot.as_of, max_age_days=1,
+                    context=_join(
+                        ", ".join(f"{model.family} ${model.blended_usd_per_mtok:.2f}" for model in flagships),
+                        "each lab's priciest recent model: pricing power at the top", live,
+                    ),
+                    today=sources.today,
+                )
+            )
+        for family in snapshot.families:
+            members = snapshot.by_family(family)
+            output.notes.append(
+                f"OpenRouter {family}: "
+                + "; ".join(
+                    f"{model.model_id} ${model.input_usd_per_mtok:g} in / ${model.output_usd_per_mtok:g} out"
+                    + (f" (listed {model.created})" if model.created else "")
+                    for model in members
+                )
+                + " per 1M tokens."
+            )
+        output.notes.append(f"Token price caveat: {snapshot.caveat}")
+        return output
+
+    return run
+
+
+def gpu_cloud_signal(models: Sequence[str] = DEFAULT_CLOUD_MODELS, *, floor: bool = True) -> SignalFn:
+    """Multi-cloud on-demand GPU price: the median cloud and (``floor``) the cheapest one."""
+
+    def run(sources: SignalSources) -> SignalOutput:
+        snapshot = sources.gpu_cloud.get_quotes(models)
+        output = SignalOutput()
+        for quote in snapshot.quotes:
+            key = quote.model.lower().replace(" ", "")
+            label = f"{quote.gpu_name} {quote.vram_gb}GB" if quote.vram_gb else quote.gpu_name
+            sample = f"n={quote.n} in-stock offers from {quote.providers} clouds"
+            thin = "THIN SAMPLE, indicative only" if quote.is_thin else ""
+            stale = "feed flagged stale by its source" if quote.feed_stale else ""
+            tail = "on-demand list prices, no history"
+            output.add(
+                make_card(
+                    f"gpu_cloud_{key}_median", "UnitedCompute",
+                    f"{label} multi-cloud on-demand, median", quote.median, "USD/GPU-hr",
+                    quote.as_of, max_age_days=1,
+                    context=_join(
+                        f"min ${quote.low:.2f} ({quote.cheapest_provider}) / p25 ${quote.p25:.2f} / "
+                        f"p75 ${quote.p75:.2f} / max ${quote.high:.2f}"
+                        if None not in (quote.low, quote.p25, quote.p75, quote.high) else "",
+                        sample, thin, stale, tail,
+                    ),
+                    today=sources.today,
+                )
+            )
+            if floor:
+                output.add(
+                    make_card(
+                        f"gpu_cloud_{key}_min", "UnitedCompute",
+                        f"{label} multi-cloud on-demand, cheapest", quote.low, "USD/GPU-hr",
+                        quote.as_of, max_age_days=1,
+                        context=_join(
+                            f"at {quote.cheapest_provider}",
+                            f"datacenter median ${quote.datacenter_median:.2f}"
+                            if quote.datacenter_median is not None else "",
+                            f"community floor ${quote.community_low:.2f}"
+                            if quote.community_low is not None else "",
+                            sample, thin, stale, tail,
+                        ),
+                        today=sources.today,
+                    )
+                )
+        for label, message in snapshot.errors:
+            output.notes.append(f"GPU cloud {label}: {message}")
+        output.notes.append(f"GPU cloud caveat: {snapshot.caveat}")
+        return output
+
+    return run
+
+
+# ── crypto leverage, on-chain rates and mining ───────────────────
+
+
+def crypto_oi_signal(coins: Sequence[str] = DEFAULT_COINS) -> SignalFn:
+    """Perp open interest and OI-weighted funding across OKX, Bybit and Binance.
+
+    A venue that is geo-blocked from this network is left out and named on
+    every card; the signal only fails when no venue answers at all.
+    """
+
+    def run(sources: SignalSources) -> SignalOutput:
+        aggregates = sources.crypto_oi.get_many(coins)
+        output = SignalOutput()
+        today = sources.current_date().isoformat()
+        partial: dict[str, list[str]] = {}
+        for coin, aggregate in aggregates.items():
+            coverage = aggregate.coverage_note
+            breakdown = ", ".join(
+                f"{venue.venue} {format_value(venue.open_interest_usd, 'USD')}" for venue in aggregate.venues
+            )
+            output.add(
+                make_card(
+                    f"crypto_oi_{coin.lower()}", "OKX / Bybit / Binance",
+                    f"{coin} perp open interest, aggregated", aggregate.total_open_interest_usd, "USD",
+                    today, max_age_days=1,
+                    context=_join(
+                        coverage,
+                        f"{aggregate.total_open_interest:,.0f} {coin}",
+                        breakdown,
+                        "leverage standing in the market; live quote, no history",
+                    ),
+                    today=sources.today,
+                )
+            )
+            funding = aggregate.weighted_funding_annualized_pct
+            if funding is not None:
+                venues = ", ".join(
+                    f"{venue.venue} {venue.funding_annualized_pct:+.1f}%"
+                    for venue in aggregate.venues if venue.funding_annualized_pct is not None
+                )
+                output.add(
+                    make_card(
+                        f"crypto_oi_funding_{coin.lower()}", "OKX / Bybit / Binance",
+                        f"{coin} perp funding, OI-weighted", funding, "% ann.", today, max_age_days=1,
+                        context=_join(coverage, venues,
+                                      "positive = longs pay shorts = leveraged long demand; live quote, no history"),
+                        today=sources.today,
+                    )
+                )
+            if aggregate.failures:
+                partial.setdefault(coverage, []).append(coin)
+        for coverage, affected in partial.items():
+            output.notes.append(
+                f"Crypto OI ({', '.join(affected)}): {coverage}. "
+                "A total over fewer venues is not comparable with a full one."
+            )
+        return output
+
+    return run
+
+
+def defi_yield_signal() -> SignalFn:
+    """Aave v3 / Compound v3 USDC and USDT supply APY on Ethereum, and their deposit-weighted rate."""
+
+    def run(sources: SignalSources) -> SignalOutput:
+        rates = sources.defi_yields.get_stablecoin_lending_rates()
+        output = SignalOutput()
+        today = sources.current_date().isoformat()
+        weighted = rates.weighted_apy
+        if weighted is not None:
+            output.series["defi:stable_apy"] = (Observation(today, weighted),)
+            output.add(
+                make_card(
+                    "defi_stable_supply_apy", "DefiLlama yields",
+                    "DeFi stablecoin supply APY (Aave v3 + Compound v3, deposit-weighted)", weighted, "%",
+                    today, delta_7d=rates.weighted_change_7d, delta_30d=rates.weighted_change_30d,
+                    max_age_days=1, deadband=0.1,
+                    context=_join(
+                        ", ".join(f"{pool.label} {pool.apy_base:.2f}%" for pool in rates.pools),
+                        f"deposits {format_value(rates.total_tvl_usd, 'USD')}",
+                        "on-chain dollar rate, set by borrowing demand: rising = traders levering up",
+                    ),
+                    today=sources.today,
+                )
+            )
+        for pool in rates.pools:
+            output.add(
+                make_card(
+                    f"defi_apy_{pool.project.replace('-', '_')}_{pool.symbol.lower()}", "DefiLlama yields",
+                    f"{pool.project} {pool.symbol} supply APY ({rates.chain})", pool.apy_base, "%",
+                    today, delta_7d=pool.apy_change_7d, delta_30d=pool.apy_change_30d,
+                    max_age_days=1, deadband=0.1,
+                    context=_join(
+                        f"deposits {format_value(pool.tvl_usd, 'USD')}",
+                        f"30d mean {pool.apy_mean_30d:.2f}%" if pool.apy_mean_30d is not None else "",
+                        f"plus {pool.apy_reward:.2f}% token incentives" if pool.apy_reward else "",
+                        "base rate paid by borrowers, incentives excluded",
+                    ),
+                    today=sources.today,
+                )
+            )
+        return output
+
+    return run
+
+
+def btc_mining_signal() -> SignalFn:
+    """Bitcoin hashrate (7-day average), the next difficulty adjustment and the fee market."""
+
+    def run(sources: SignalSources) -> SignalOutput:
+        snapshot = sources.btc_mining.get_snapshot()
+        output = SignalOutput()
+        hashrate = snapshot.hashrate
+        if hashrate is not None:
+            output.series["btc:hashrate"] = hashrate.observations
+            output.add(
+                series_card(
+                    "btc_hashrate", "mempool.space", "Bitcoin network hashrate (7d average)",
+                    hashrate.observations, "EH/s", max_age_days=3,
+                    context=_join(
+                        _pct_text("7d", hashrate.pct_7d), _pct_text("30d", hashrate.pct_30d),
+                        f"current estimate {hashrate.current_ehs:,.0f} EH/s" if hashrate.current_ehs else "",
+                        "machines switched on: falling = mining stopped paying (miner capitulation)",
+                    ),
+                    today=sources.today,
+                )
+            )
+        difficulty = snapshot.difficulty
+        if difficulty is not None:
+            output.add(
+                make_card(
+                    "btc_difficulty_next", "mempool.space", "Bitcoin next difficulty adjustment (expected)",
+                    difficulty.change_pct, "%", difficulty.as_of, max_age_days=1, deadband=0.5,
+                    context=_join(
+                        f"retarget in {difficulty.remaining_blocks:,} blocks"
+                        + (f" (~{difficulty.estimated_retarget_date})" if difficulty.estimated_retarget_date else "")
+                        if difficulty.remaining_blocks is not None else "",
+                        f"epoch {difficulty.progress_pct:.0f}% done" if difficulty.progress_pct is not None else "",
+                        f"previous {difficulty.previous_change_pct:+.2f}%"
+                        if difficulty.previous_change_pct is not None else "",
+                        "positive = hashrate arrived faster than the last retarget assumed; live estimate",
+                    ),
+                    today=sources.today,
+                )
+            )
+        fees = snapshot.fees
+        if fees is not None:
+            tiers = ", ".join(
+                f"{label} {value:g}" for label, value in
+                (("30min", fees.half_hour), ("1h", fees.hour), ("economy", fees.economy), ("floor", fees.minimum))
+                if value is not None
+            )
+            output.add(
+                make_card(
+                    "btc_fee_fastest", "mempool.space", "Bitcoin next-block fee rate", fees.fastest,
+                    "sat/vB", fees.as_of, max_age_days=1,
+                    context=_join(
+                        tiers,
+                        "EMPTY MEMPOOL: no competition for block space" if fees.is_empty_mempool
+                        else "light demand: a small premium buys the next block" if fees.fastest < 10
+                        else "blocks are contested: on-chain demand is bidding for space",
+                        "live quote, no history",
+                    ),
+                    today=sources.today,
+                )
+            )
+        for label, message in snapshot.errors.items():
+            output.notes.append(f"Bitcoin mining {label} unavailable: {message}")
+        if not output.cards:
+            raise RuntimeError("; ".join(output.notes) or "mempool.space returned nothing")
+        return output
+
+    return run
+
+
+# ── gold in Shanghai, China futures ──────────────────────────────
+
+
+def shanghai_gold_signal() -> SignalFn:
+    """SGE Au99.99 and its premium over COMEX gold, in percent and USD per ounce."""
+
+    def run(sources: SignalSources) -> SignalOutput:
+        premium = sources.sge_gold.get_premium()
+        sge = premium.sge
+        output = SignalOutput()
+        output.add(
+            make_card(
+                "sge_au9999", "Shanghai Gold Exchange (Eastmoney)", "SGE Au99.99 spot gold",
+                sge.last, "CNY/g", sge.as_of, max_age_days=5, precision=2,
+                context=_join(
+                    f"vs prev close {sge.change_pct:+.2f}%" if sge.change_pct is not None else "",
+                    f"= ${premium.sge_usd_per_oz:,.2f}/oz at USD/CNY {premium.usd_cny:.4f}",
+                    f"last trade {sge.traded_at}",
+                    "China's onshore gold price; live quote, no history",
+                ),
+                today=sources.today,
+            )
+        )
+        pct = premium.premium_pct
+        if pct < -0.3:
+            regime = "DISCOUNT: China is not bidding for metal, the rally is someone else's"
+        elif pct < 0.3:
+            regime = "at parity: no pull from Chinese physical demand either way"
+        elif pct < 1.0:
+            regime = "modest premium: the normal pull of Chinese imports"
+        else:
+            regime = "ELEVATED premium: Chinese demand is outrunning import quotas"
+        matching = (
+            f"legs matched within {premium.leg_gap_seconds / 60.0:.0f} min of the Shanghai print"
+            if premium.is_time_matched
+            else f"LEGS {premium.leg_gap_seconds / 3600.0:.1f}h APART: indicative only"
+        )
+        legs = (
+            f"SGE ${premium.sge_usd_per_oz:,.2f}/oz vs {premium.comex_symbol} "
+            f"${premium.comex_usd_per_oz:,.2f}/oz at USD/CNY {premium.usd_cny:.4f}"
+        )
+        output.add(
+            make_card(
+                "shanghai_gold_premium", "SGE Au99.99 / Yahoo GC=F, CNY=X",
+                "Shanghai gold premium over COMEX", pct, "%", sge.as_of, max_age_days=5, precision=3,
+                context=_join(f"{premium.premium_usd:+,.2f} USD/oz", regime, matching, legs,
+                              "vs front-month futures, not London spot; no history"),
+                today=sources.today,
+            )
+        )
+        output.add(
+            make_card(
+                "shanghai_gold_premium_usd", "SGE Au99.99 / Yahoo GC=F, CNY=X",
+                "Shanghai gold premium over COMEX, per ounce", premium.premium_usd, "USD/oz",
+                sge.as_of, max_age_days=5, precision=2,
+                context=_join(f"{pct:+.3f}%", matching, legs, "positive = China pays more for metal; no history"),
+                today=sources.today,
+            )
+        )
+        if not premium.is_time_matched:
+            output.notes.append(
+                "Shanghai gold premium: no international bar within 30 minutes of the last Shanghai trade "
+                f"({sge.traded_at}); the legs are {premium.leg_gap_seconds / 3600.0:.1f}h apart, so the premium is indicative."
+            )
+        return output
+
+    return run
+
+
+def china_futures_signal(codes: Sequence[str] = DEFAULT_CONTRACTS) -> SignalFn:
+    """Main-contract China futures (freight ``EC``, lithium ``LC``, hogs ``LH``, rebar ``RB`` …)."""
+
+    def run(sources: SignalSources) -> SignalOutput:
+        board = sources.china_futures.get_quotes(codes)
+        output = SignalOutput()
+        for quote in board.quotes:
+            change = quote.change_pct
+            oi_change = quote.open_interest_change
+            output.add(
+                make_card(
+                    f"cn_fut_{quote.code.lower()}", f"Eastmoney {quote.exchange}",
+                    f"{quote.name} main contract ({quote.code})", quote.last, quote.unit, quote.as_of,
+                    max_age_days=10,
+                    context=_join(
+                        f"vs prev settle {change:+.2f}%" if change is not None else "",
+                        f"OI {quote.open_interest:,.0f}"
+                        + (f" (d/d {oi_change:+,.0f})" if oi_change is not None else "")
+                        if quote.open_interest is not None else "",
+                        f"volume {quote.volume:,.0f}",
+                        quote.prices,
+                        "live quote, no history",
+                    ),
+                    today=sources.today,
+                )
+            )
+        for label, message in board.errors.items():
+            output.notes.append(f"China futures {label} dropped: {message}")
+        return output
+
+    return run
+
+
+# ── real assets, housing, crowd forecasts ────────────────────────
+
+
+def real_asset_signal(symbol: str) -> SignalFn:
+    """One whitelisted real-asset proxy: ``TTF=F``, ``BDRY``, ``SRUUF``, ``U-UN.TO`` or ``^SKEW``."""
+
+    def run(sources: SignalSources) -> SignalOutput:
+        series = sources.real_assets.get_series(symbol)
+        output = SignalOutput()
+        output.series[f"yahoo:{series.symbol}"] = series.observations
+        output.add(
+            series_card(
+                f"real_{series.info.key}", f"Yahoo {series.symbol}", series.title,
+                series.observations, series.unit, max_age_days=series.info.max_age_days,
+                context=_join(_pct_text("7d", series.pct_7d), _pct_text("30d", series.pct_30d), series.info.note),
+                today=sources.today,
+            )
+        )
+        return output
+
+    return run
+
+
+def zillow_signal(*, home_values: bool = True) -> SignalFn:
+    """Zillow national rent (ZORI) and, with ``home_values``, home value (ZHVI): level and YoY rate."""
+
+    def run(sources: SignalSources) -> SignalOutput:
+        output = SignalOutput()
+        fetchers = [("zori", sources.zillow.get_rent_index)]
+        if home_values:
+            fetchers.append(("zhvi", sources.zillow.get_home_value_index))
+        for key, fetch in fetchers:
+            try:
+                series = fetch()
+            except Exception as exc:  # noqa: BLE001 — rent and home values are independent files
+                output.notes.append(f"Zillow {key.upper()} unavailable: {type(exc).__name__}: {exc}")
+                continue
+            yoy = series.yoy_series
+            output.series[f"zillow:{key}"] = series.observations
+            output.series[f"zillow:{key}_yoy"] = yoy
+            mom, yoy_now = series.mom_pct, series.yoy_pct
+            adjusted = "seasonally adjusted" if series.metric.seasonally_adjusted else "NOT seasonally adjusted"
+            output.add(
+                series_card(
+                    f"zillow_{key}_yoy", f"Zillow {key.upper()}",
+                    f"{series.metric.title}, year over year", yoy, "%", max_age_days=80,
+                    context=_join(
+                        f"level {format_value(series.latest_value, 'USD')}",
+                        f"MoM {mom:+.2f}% ({adjusted})" if mom is not None else "",
+                        series.metric.note,
+                        "monthly: 30d change = this month's YoY rate minus last month's",
+                    ),
+                    today=sources.today,
+                )
+            )
+            output.add(
+                series_card(
+                    f"zillow_{key}", f"Zillow {key.upper()}", series.metric.title,
+                    series.observations, "USD", max_age_days=80,
+                    context=_join(
+                        f"YoY {yoy_now:+.2f}%" if yoy_now is not None else "",
+                        f"MoM {mom:+.2f}% ({adjusted})" if mom is not None else "",
+                        "monthly, published mid-month for the month before",
+                    ),
+                    today=sources.today,
+                )
+            )
+        if not output.cards:
+            raise RuntimeError("; ".join(output.notes) or "Zillow returned nothing")
+        return output
+
+    return run
+
+
+def crowd_forecast_signal(query: str, *, label: str | None = None, max_markets: int = 2) -> SignalFn:
+    """Crowd forecasts matching ``query`` (Manifold play money, Metaculus), to set against real money.
+
+    Only open binary questions that publish a probability become cards.
+    Metaculus questions arrive without one for anonymous clients: they are
+    listed in the notes, never given a number.
+    """
+
+    def run(sources: SignalSources) -> SignalOutput:
+        result = sources.forecast_crowd.search(query, limit=8)
+        output = SignalOutput()
+        priced = list(result.priced)
+        low, high = _UNDECIDED
+        undecided = [forecast for forecast in priced if low <= (forecast.probability or 0.0) <= high]
+        for forecast in (undecided or priced)[: max(1, max_markets)]:
+            source = "Manifold" if forecast.source == "manifold" else "Metaculus"
+            money = "play-money (mana) market" if forecast.source == "manifold" else "community forecast"
+            output.add(
+                make_card(
+                    f"{forecast.source}_{forecast.question_id}", source,
+                    f"{label + ': ' if label else ''}{forecast.title[:90]}", forecast.probability * 100.0, "%",
+                    forecast.updated_at or sources.current_date().isoformat(), max_age_days=14, deadband=1.0,
+                    context=_join(
+                        f"{forecast.forecasters:,} forecasters" if forecast.forecasters is not None else "",
+                        "THIN, indicative only" if forecast.is_thin else "",
+                        f"volume {forecast.volume:,.0f} mana" if forecast.volume else "",
+                        f"closes {forecast.close_date}" if forecast.close_date else "",
+                        f"{money}, NOT real money: a second opinion on a priced contract; no history",
+                    ),
+                    today=sources.today,
+                )
+            )
+        withheld = [f for f in result.unpriced if f.source == "metaculus"]
+        if withheld:
+            listed = "; ".join(
+                f"{forecast.title[:70]}"
+                + (f" ({forecast.forecasters} forecasters)" if forecast.forecasters else "")
+                for forecast in withheld[:3]
+            )
+            output.notes.append(f"{METACULUS_WITHHELD_NOTE}. Matching questions: {listed}.")
+        for source, message in result.errors.items():
+            output.notes.append(f"Crowd forecast source {source} unavailable: {message}")
+        if not output.cards:
+            raise RuntimeError(
+                f"no open crowd forecast with a published probability matches {query!r}"
+                + (f" ({'; '.join(output.notes)})" if output.notes else "")
+            )
+        return output
+
+    return run
+
+
 __all__ = [
     "SignalFn",
     "SignalOutput",
     "SignalSources",
     "auction_signal",
+    "btc_mining_signal",
     "cboe_put_call_signal",
     "cboe_volatility_signal",
     "cboe_vx_futures_signal",
     "cftc_cot_signal",
     "cftc_tff_signal",
+    "china_futures_signal",
     "china_macro_signal",
+    "crowd_forecast_signal",
+    "crypto_oi_signal",
     "defi_tvl_signal",
+    "defi_yield_signal",
     "fear_greed_signal",
     "fed_path_signal",
     "finra_short_signal",
     "form4_signal",
     "fred_signal",
+    "gpu_cloud_signal",
     "gpu_spot_signal",
     "hyperliquid_funding_signal",
     "hyperliquid_perp_signal",
     "kalshi_signal",
     "nyfed_liquidity_signal",
     "polymarket_signal",
+    "real_asset_signal",
+    "shanghai_gold_signal",
     "stablecoin_signal",
     "tga_signal",
+    "token_price_signal",
     "yahoo_signal",
+    "zillow_signal",
 ]

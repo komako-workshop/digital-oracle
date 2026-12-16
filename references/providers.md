@@ -1,13 +1,16 @@
 # Provider API Reference
 
-Every provider is keyless. `YahooPriceProvider` and `YFinanceProvider` need the
-`yfinance` package; the other twenty-two use only the Python standard library.
+Every provider is keyless. Thirty-two (32 of 34) use only the Python standard
+library. The two Yahoo providers are the ones that touch the `yfinance`
+package: `YFinanceProvider` (options chains) needs it, and `YahooPriceProvider`
+uses it when it is installed and otherwise falls back to Yahoo's keyless chart
+endpoint.
 
 ```python
 from digital_oracle import (
     PolymarketProvider, PolymarketEventQuery,
     KalshiProvider, KalshiMarketQuery, KalshiSeriesQuery,
-    YahooPriceProvider, PriceHistoryQuery,   # needs yfinance
+    YahooPriceProvider, PriceHistoryQuery,   # yfinance optional
     YFinanceProvider, OptionsChainQuery,     # needs yfinance
     DeribitProvider, DeribitFuturesCurveQuery, DeribitOptionChainQuery,
     USTreasuryProvider, YieldCurveQuery, ExchangeRateQuery,
@@ -24,6 +27,10 @@ from digital_oracle import (
     FredProvider, CboeProvider, NyFedProvider, FiscalDataProvider,
     HyperliquidProvider, DefiLlamaProvider, GpuSpotProvider,
     ChinaMacroProvider, FinraProvider, FedFundsFuturesProvider,
+    # v2.0 — real-world prices; plain arguments too
+    OpenRouterProvider, GpuCloudProvider, CryptoOiProvider, DefiYieldsProvider,
+    BtcMiningProvider, SgeGoldProvider, ChinaFuturesProvider, RealAssetsProvider,
+    ZillowProvider, ForecastCrowdProvider,
     snapshot, list_topics, SignalCard, make_card, series_card, format_cards_for_prompt,
     gather, ProviderError, HttpClientError,
 )
@@ -41,13 +48,20 @@ Contents: [Polymarket](#polymarketprovider) · [Kalshi](#kalshiprovider) ·
 [Hyperliquid](#hyperliquidprovider) · [DefiLlama](#defillamaprovider) ·
 [GPU spot](#gpuspotprovider) · [China macro](#chinamacroprovider) ·
 [FINRA short volume](#finraprovider) · [Fed funds path](#fedfundsfuturesprovider) ·
+[LLM token prices](#openrouterprovider) · [GPU cloud rates](#gpucloudprovider) ·
+[Exchange open interest](#cryptooiprovider) · [DeFi lending rates](#defiyieldsprovider) ·
+[Bitcoin mining](#btcminingprovider) · [Shanghai gold](#sgegoldprovider) ·
+[China futures](#chinafuturesprovider) · [Real assets](#realassetsprovider) ·
+[Zillow](#zillowprovider) · [Crowd forecasts](#forecastcrowdprovider) ·
 [Signal cards & topic snapshots](#signal-cards-and-topic-snapshots) ·
 [Running in parallel](#gather) · [Errors](#errors) ·
 [Unavailable / legacy](#unavailable-and-legacy)
 
 The ten v1.2 providers return objects that already carry `latest`-style
 values, the **data date** and `delta_7d` / `delta_30d`. Quote those; do not
-recompute them from the raw observations.
+recompute them from the raw observations. The ten v2.0 providers read
+real-world prices (compute, tokens, leverage, freight, energy, gold, rent);
+several are live tables with **no history**, and say so.
 
 ## PolymarketProvider
 
@@ -178,7 +192,11 @@ least 35 days if you want `delta_30d`.
 
 ## YahooPriceProvider
 
-Global OHLCV history: stocks, ETFs, FX, futures, indices. **Needs `yfinance`.**
+Global OHLCV history: stocks, ETFs, FX, futures, indices. **`yfinance` is
+optional.** With it installed the bars come from `yfinance`; without it the
+provider reads Yahoo's keyless chart endpoint over plain HTTP and returns the
+same `PriceHistory`. `yahoo.backend` says which one is in use (`"yfinance"` or
+`"yahoo-chart"`), and `history.metadata` repeats it with a one-line note.
 
 ```python
 yahoo = YahooPriceProvider()
@@ -205,6 +223,11 @@ history = yahoo.get_history(PriceHistoryQuery(
 
 FX pairs and indices report zero volume; that is normal. During market hours
 the last bar is the session in progress.
+
+The chart fallback adjusts bars for splits and dividends from Yahoo's
+`adjclose`, as `yfinance` does by default, and everything else on this page
+(intervals, `limit`, `start_date` / `end_date`) behaves the same. A refusal
+from Yahoo surfaces as `ProviderError`.
 
 ## YFinanceProvider
 
@@ -973,6 +996,313 @@ days of the month that have happened. Contracts that are not listed yet are
 skipped and named in `path.skipped_symbols`. Prices come from Yahoo's chart
 endpoint over plain HTTP — no `yfinance` needed.
 
+## OpenRouterProvider
+
+The list price of intelligence: what a model vendor charges per million tokens.
+
+```python
+tokens = OpenRouterProvider()
+
+snap = tokens.get_token_prices()                 # the 5 newest priced text models of each frontier lab
+# -> TokenPriceSnapshot
+# snap.models -> tuple[TokenPrice, ...]; snap.families -> ("GPT", "Claude", "Gemini", …)
+# snap.median_input, snap.median_output, snap.median_blended      USD per 1M tokens
+# snap.cheapest, snap.priciest -> TokenPrice | None
+# snap.flagships -> each lab's priciest recent model; snap.flagship_median_blended
+# snap.by_family("Claude"), snap.catalog_size, snap.priced_count, snap.as_of, snap.caveat
+# m.model_id ("anthropic/claude-opus-5.5"), m.family, m.input_usd_per_mtok, m.output_usd_per_mtok,
+# m.blended_usd_per_mtok (3 input tokens per output token), m.created (ISO date), m.context_length
+
+narrow = tokens.get_token_prices(("GPT", "Claude"), per_family=3)
+everything = tokens.list_models()                # every priced text model, newest first
+claude = tokens.list_models("Claude")
+```
+
+Labs: `GPT`, `Claude`, `Gemini`, `DeepSeek`, `Llama`, `Grok`, `Mistral`, `Qwen`
+(`FRONTIER_FAMILIES`); any other label raises `ValueError`.
+
+**List prices, no history.** Enterprise discounts, batch tiers and prompt
+caching are not in the catalogue, and it is a live table: a card built from it
+is a level, never a trend. Compare two fetches weeks apart. Aliases
+(`…-latest`), tier variants (`…:free`), free routes, safety classifiers,
+embedding models and image / audio generators are skipped on purpose. `as_of`
+is the fetch time.
+
+## GpuCloudProvider
+
+On-demand GPU rental list prices across dozens of clouds (UnitedCompute): the
+rate card, to set against the spot marketplaces of `GpuSpotProvider`.
+
+```python
+clouds = GpuCloudProvider()
+
+snap = clouds.get_quotes(("H100", "H200", "B200"))       # in parallel
+# -> GpuCloudSnapshot
+# snap.quotes -> tuple[GpuCloudQuote, ...]; snap.errors -> ((model, message), ...); snap.caveat
+h100 = snap.quote("H100")
+# -> GpuCloudQuote | None
+# h100.median, h100.low, h100.high, h100.p25, h100.p75      USD per GPU-hour, on-demand, in stock
+# h100.n (offers), h100.providers (distinct clouds), h100.cheapest_provider
+# h100.datacenter_median, h100.community_low, h100.spread_pct (median over cheapest, %)
+# h100.is_thin        True under 5 clouds
+# h100.as_of          the feed's own updated_at; h100.feed_stale is the feed's own flag
+# h100.gpu_id ("h100-sxm-80gb"), h100.gpu_name, h100.vram_gb, h100.offers
+
+one = clouds.get_quote("B200")                   # raises ProviderError when nothing is in stock
+index = clouds.list_gpus()                       # -> list[GpuCloudSummary]: every model the feed tracks
+```
+
+Models: `H100`, `H200`, `B200`, `A100`, `RTX 4090`, `RTX 5090` map to the SXM /
+desktop builds in `CLOUD_GPU_IDS`; any other string is passed through as a
+literal feed id (`"l40s-48gb"`).
+
+**List prices, one row per provider and tier.** Not volume-weighted; reserved
+and enterprise pricing is absent; no history, so there is no 7d / 30d change.
+Always report `n` and the cloud count beside the price.
+
+## CryptoOiProvider
+
+Perpetual open interest and funding, summed over OKX, Bybit and Binance.
+
+```python
+oi = CryptoOiProvider()
+
+btc = oi.get_open_interest("BTC")
+# -> AggregatedOpenInterest
+# btc.total_open_interest (coins), btc.total_open_interest_usd
+# btc.weighted_funding_annualized_pct      OI-weighted across the venues that answered
+# btc.venues -> tuple[VenueOpenInterest, ...]; btc.venue("OKX") -> VenueOpenInterest | None
+# btc.failures -> tuple[VenueFailure, ...]; btc.is_partial; btc.venue_names
+# btc.coverage_note    "Binance geo-blocked (451), aggregated OKX+Bybit"
+# v.venue, v.symbol, v.open_interest, v.open_interest_usd, v.mark_price,
+# v.funding_rate, v.funding_interval_hours, v.funding_annualized_pct, v.as_of
+
+many = oi.get_many(("BTC", "ETH", "SOL"))         # -> {coin: AggregatedOpenInterest}
+okx = oi.get_venue("OKX", "BTC")                  # one venue; raises whatever that venue threw
+```
+
+**No network reaches all three exchanges.** Measured 2026-12-16: a US address
+gets HTTP 451 from Binance and HTTP 403 from Bybit; a Philippine line cannot
+reach OKX or Bybit at all. A venue that fails is left out, named in `failures`
+and in `coverage_note`, and not asked again for five minutes. `get_open_interest`
+raises `ProviderError` only when no venue answers. A total over two venues is
+not comparable with a total over three: quote `coverage_note` with the number.
+Live quotes with no history, so there is no 7d / 30d change.
+
+## DefiYieldsProvider
+
+What a dollar earns lent on-chain: the stablecoin supply rate in Aave v3 and
+Compound v3 (DefiLlama yields).
+
+```python
+defi = DefiYieldsProvider()
+
+rates = defi.get_stablecoin_lending_rates()      # Ethereum, aave-v3 + compound-v3, USDC + USDT
+# -> StablecoinLendingRates
+# rates.weighted_apy                 deposit-weighted base supply APY, percent
+# rates.weighted_change_7d, rates.weighted_change_30d      percentage points (None unless every pool has one)
+# rates.total_tvl_usd, rates.chain, rates.as_of (fetch time)
+# rates.pools -> tuple[LendingPool, ...], largest first; rates.pool("aave-v3", "USDC")
+# p.project, p.symbol, p.tvl_usd, p.apy_base, p.apy_reward,
+# p.apy_change_1d, p.apy_change_7d, p.apy_change_30d, p.apy_mean_30d, p.label
+
+other = defi.get_stablecoin_lending_rates(projects=("aave-v3",), symbols=("USDC",), chain="Arbitrum")
+```
+
+`apy_base` is the organic rate paid by borrowers; token incentives
+(`apy_reward`) are reported separately and never added. A project lists
+several pools per coin (Aave's Prime and Horizon markets): the main market is
+the unlabelled pool with the most deposits, and the others are ignored. The
+changes are DefiLlama's own. No matching market raises `ProviderError`, never
+a zero rate.
+
+## BtcMiningProvider
+
+Bitcoin's physical layer, from mempool.space.
+
+```python
+mining = BtcMiningProvider()
+
+snap = mining.get_snapshot()                     # all three in parallel
+# -> BtcMiningSnapshot: snap.hashrate, snap.difficulty, snap.fees (each may be None), snap.errors
+
+rate = mining.get_hashrate()                     # window "3m" (also "1m", "6m", "1y", "2y", "3y")
+# -> BtcHashrate
+# rate.latest_ehs, rate.as_of            7-day average, EH/s
+# rate.delta_7d, rate.delta_30d, rate.pct_7d, rate.pct_30d
+# rate.observations (7-day average), rate.daily (raw daily estimates), rate.current_ehs
+
+adj = mining.get_difficulty_adjustment()
+# -> BtcDifficultyAdjustment
+# adj.change_pct (expected at the next retarget), adj.remaining_blocks, adj.progress_pct,
+# adj.estimated_retarget_date, adj.previous_change_pct, adj.avg_block_seconds, adj.as_of
+
+fees = mining.get_fees()
+# -> BtcFees: fees.fastest, fees.half_hour, fees.hour, fees.economy, fees.minimum (sat/vB)
+# fees.is_empty_mempool      True when the next block costs no more than the relay floor
+```
+
+Daily hashrate is an estimate from block times and jumps 10% from one day to
+the next, so the headline series is a 7-day average. `"1m"` holds 30 daily
+points, one short of a 30-day change, hence the three-month default. The
+difficulty change is a live forecast until the retarget happens.
+
+## SgeGoldProvider
+
+Shanghai gold and its premium over the world price.
+
+```python
+sge = SgeGoldProvider()
+
+quote = sge.get_quote()
+# -> SgeGoldQuote
+# quote.last (CNY per gram), quote.open, quote.high, quote.low, quote.prev_close, quote.change_pct
+# quote.volume_kg, quote.as_of (trade date in Beijing), quote.traded_at (UTC)
+
+premium = sge.get_premium()
+# -> ShanghaiGoldPremium
+# premium.premium_usd        Shanghai minus COMEX, USD per troy ounce (positive = China pays more)
+# premium.premium_pct        the same in percent of the COMEX price
+# premium.sge_usd_per_oz, premium.comex_usd_per_oz, premium.usd_cny, premium.sge, premium.as_of
+# premium.leg_gap_seconds, premium.is_time_matched
+```
+
+`premium = Au99.99 × 31.1034768 / USDCNY − COMEX`, from Eastmoney `118.AU9999`
+and Yahoo `GC=F` and `CNY=X`. **The legs are matched in time**: the Shanghai
+exchange shuts between sessions while COMEX trades almost around the clock, so
+the international legs are read from 15-minute bars at the moment of the last
+Shanghai trade. `is_time_matched` is false when no bar lies within 30 minutes
+(`leg_gap_seconds` says how far); treat the premium as indicative then. The
+comparison is against front-month futures, not London spot, and the onshore
+yuan: the premium an importer faces. Live quote, no history. Yahoo's futures
+feed runs about ten minutes behind, so in a fast market the premium carries
+several dollars of noise: read anything inside roughly ±0.3% as parity.
+
+## ChinaFuturesProvider
+
+Main-contract China commodity futures (Eastmoney): prices no Western exchange
+quotes.
+
+```python
+cn = ChinaFuturesProvider()
+
+board = cn.get_quotes(("EC", "LC", "LH", "RB"))  # in parallel
+# -> ChinaFuturesBoard
+# board.quotes -> tuple[MainContractQuote, ...]; board.errors -> {code: why it was dropped}
+ec = board.quote("EC")
+# -> MainContractQuote | None
+# ec.last, ec.unit ("pts"), ec.change_pct (vs the previous settlement), ec.prev_settle, ec.prev_close
+# ec.open, ec.high, ec.low, ec.volume, ec.turnover_cny
+# ec.open_interest, ec.open_interest_change
+# ec.as_of (trade date in Beijing), ec.traded_at (UTC), ec.name, ec.local_name, ec.exchange, ec.prices
+
+rebar = cn.get_quote("RB")                       # one product; raises when it has no price or volume
+```
+
+| Code | Product | Exchange | Unit |
+|------|---------|----------|------|
+| `EC` | Container freight index, Europe line | INE | index points |
+| `LC` | Lithium carbonate | GFEX | CNY/t |
+| `LH` | Live hogs | DCE | CNY/t |
+| `RB` | Rebar | SHFE | CNY/t |
+| `HC` | Hot-rolled coil | SHFE | CNY/t |
+| `I` | Iron ore | DCE | CNY/t |
+| `JM` | Coking coal | DCE | CNY/t |
+| `CU` | Copper | SHFE | CNY/t |
+| `SC` | Crude oil | INE | CNY/bbl |
+
+Each product is read through its main-continuous alias (`142.ecm`, `113.rbm`,
+the table is `CHINA_MAIN_CONTRACTS`), which Eastmoney rolls to the most-traded
+month: no dated contract code is stored anywhere. **The quote is its own
+test**: a product that answers with no price, or no volume in its latest
+session, is dropped into `errors` and never returned as a number. That
+includes the half hour before the 09:00 Beijing open, when Eastmoney blanks
+every product that has no night session (`EC`, `LC`, `LH`). An unknown code
+raises `ValueError`. Live quotes, no history from this endpoint.
+
+## RealAssetsProvider
+
+Five real-asset and tail-risk series from Yahoo's chart endpoint, with units.
+
+```python
+real = RealAssetsProvider()
+
+ttf = real.get_series("TTF=F")                   # or the short key: "ttf"
+# -> RealAssetSeries
+# ttf.latest_value, ttf.unit ("EUR/MWh"), ttf.as_of, ttf.title
+# ttf.delta_7d, ttf.delta_30d, ttf.pct_7d, ttf.pct_30d
+# ttf.observations (three months of daily closes), ttf.price (live quote), ttf.currency, ttf.info.note
+
+many = real.get_many(("TTF=F", "BDRY", "SRUUF", "^SKEW"))     # -> {symbol: RealAssetSeries}
+```
+
+| Symbol | Key | What it is | Unit |
+|--------|-----|------------|------|
+| `TTF=F` | `ttf` | Dutch TTF natural gas, front month | EUR/MWh |
+| `BDRY` | `dry_bulk` | Dry bulk freight futures ETF | USD |
+| `SRUUF` | `uranium` | Sprott Physical Uranium Trust (OTC, USD) | USD |
+| `U-UN.TO` | `uranium_cad` | The same trust on Toronto | CAD |
+| `^SKEW` | `skew` | CBOE SKEW index | points |
+
+A whitelist (`REAL_ASSET_SYMBOLS`) on purpose: every entry carries its unit
+and its trap. Any other ticker raises `ValueError`; use `yahoo_signal()` for
+it. No `yfinance` needed.
+
+## ZillowProvider
+
+Zillow's national rent and home-value indexes.
+
+```python
+zillow = ZillowProvider()
+
+rent = zillow.get_rent_index()                   # ZORI: typical asking rent
+# -> ZillowSeries
+# rent.latest_value (USD), rent.as_of (month end), rent.mom_pct, rent.yoy_pct
+# rent.yoy_change_1m         this month's year-over-year rate minus last month's, in points
+# rent.observations, rent.yoy_series, rent.region ("United States"), rent.metric.seasonally_adjusted
+
+homes = zillow.get_home_value_index()            # ZHVI: typical home value, seasonally adjusted
+same = zillow.get_series("zhvi")
+```
+
+The files are several megabytes of metro rows; the national row is the first
+one, so the provider asks for the first 96 KB with an HTTP `Range` request and
+falls back to the whole file only if the row is not in it. Monthly, published
+mid-month for the month before: a 3 to 7 week old reading is current. ZORI is
+**not** seasonally adjusted, so its month-over-month rate carries the season;
+read the year-over-year rate.
+
+## ForecastCrowdProvider
+
+Crowd forecasts from Manifold and Metaculus: a second opinion on an event,
+never a price.
+
+```python
+crowd = ForecastCrowdProvider()
+
+result = crowd.search("US recession", limit=5)   # both communities, in parallel
+# -> CrowdForecastResult
+# result.forecasts -> tuple[CrowdForecast, ...]; result.errors -> {source: message}
+# result.priced      open binary questions with a probability, most forecasters first
+# result.unpriced    open questions with no published probability
+# result.from_source("manifold")
+# f.source, f.title, f.url, f.probability (0-1 or None), f.forecasters, f.volume (mana),
+# f.close_date, f.updated_at, f.resolved, f.kind, f.is_binary, f.is_thin (under 20 forecasters)
+
+markets = crowd.search_manifold("US recession")
+questions = crowd.search_metaculus("US recession")
+```
+
+**Manifold is play money (mana); Metaculus is reputation.** Neither is a
+real-money price: set them against Polymarket or Kalshi, never in their place.
+**Metaculus withholds its community prediction from anonymous API clients**:
+the questions come back with `probability` `None`. That means "not published
+here", not zero; the provider never invents the number, and
+`crowd_forecast_signal` lists those questions in `output.notes` instead of
+making a card. A multiple-choice or numeric question has no single
+probability either. Search results are unfiltered: read the title and the
+close date before comparing with a contract.
+
 ## Signal cards and topic snapshots
 
 Numbers reach the model already computed. A `SignalCard` is one signal with
@@ -980,8 +1310,8 @@ its value, data date, staleness, 7d / 30d change and direction; `snapshot()`
 returns a list of them for a preset question.
 
 ```python
-result = snapshot("fed_rates")               # also: recession, gold, btc_crypto, ai_bubble,
-                                             #       china_macro, us_equities, geopolitics
+result = snapshot("fed_rates")               # also: recession, gold, btc_crypto, ai_bubble, china_macro,
+                                             #       us_equities, geopolitics, energy_shipping
 # -> SnapshotResult
 # result.cards, result.derived_cards -> list[SignalCard]
 # result.errors -> {signal label: message}     report these; never fill them in
@@ -1054,6 +1384,16 @@ print(format_cards_for_prompt(deck + ([liquidity] if liquidity else [])))
 | `defi_tvl_signal(chain=None)` | DeFi TVL, all chains or one | — |
 | `gpu_spot_signal(models=("H100", "A100", "RTX 4090"))` | Median rental ask per model and venue (live, no trend) | — |
 | `china_macro_signal()` | CGB 10Y, yuan fixing, CNH−CNY spread, iron ore, rebar, margin balance | `china:cgb10y` |
+| `token_price_signal(*, per_family=5)` | Frontier LLM list price per 1M tokens: median, cheapest and flagship-tier blended price (live, no trend); one note per lab | — |
+| `gpu_cloud_signal(models=("H100", "H200", "B200"), *, floor=True)` | Multi-cloud on-demand price per model: the median cloud and, with `floor`, the cheapest (live, no trend) | — |
+| `crypto_oi_signal(coins=("BTC", "ETH", "SOL"))` | Per coin: perp open interest in USD and OI-weighted funding over OKX, Bybit and Binance; the venue coverage is in every card's context and in a note | — |
+| `defi_yield_signal()` | Deposit-weighted Aave v3 + Compound v3 stablecoin supply APY, plus one card per pool, with DefiLlama's 7d / 30d change | `defi:stable_apy` |
+| `btc_mining_signal()` | Bitcoin hashrate (7-day average), the expected next difficulty adjustment, the next-block fee rate | `btc:hashrate` |
+| `shanghai_gold_signal()` | SGE Au99.99 in CNY/g and the Shanghai premium over COMEX in percent and in USD/oz (live, no trend) | — |
+| `china_futures_signal(codes=("EC", "LC", "LH", "RB"))` | One card per main contract with a real price and volume; dropped products are notes | — |
+| `real_asset_signal(symbol)` | One whitelisted series (`"TTF=F"`, `"BDRY"`, `"SRUUF"`, `"U-UN.TO"`, `"^SKEW"`) with 7d / 30d change | `yahoo:<SYMBOL>` |
+| `zillow_signal(*, home_values=True)` | Zillow rent (ZORI): year-over-year rate and level; with `home_values`, the same for ZHVI | `zillow:zori`, `zillow:zori_yoy`, `zillow:zhvi`, `zillow:zhvi_yoy` |
+| `crowd_forecast_signal(query, *, label=None, max_markets=2)` | Open binary Manifold (and, when published, Metaculus) forecasts matching `query`; raises when none carries a probability | — |
 
 `polymarket_signal` takes whatever the search ranks first among contracts the
 market is still undecided on, so read the card's title before quoting it: a
@@ -1080,8 +1420,19 @@ Derived cards are pure functions in `digital_oracle.cards` over those series
 `hy_oas_card(oas)`, `vix_term_structure_card(vix, vix3m)`,
 `copper_gold_card(copper, gold)`, `gold_silver_card(gold, silver)`,
 `hyg_ief_card(hyg, ief)`, `cn_us_10y_spread_card(china_10y, us_10y)`,
-`net_liquidity_card(tga_usd, rrp_usd, fed_assets_usd=None)` and the general
-`ratio_card(card_id, title, numerator, denominator, *, source)`.
+`net_liquidity_card(tga_usd, rrp_usd, fed_assets_usd=None)`,
+`defi_sofr_spread_card(defi_apy, sofr)` (the on-chain dollar rate minus SOFR)
+and the general `ratio_card(card_id, title, numerator, denominator, *, source)`.
+`forecast_gap_card(market, crowd)` takes two probability **cards** rather than
+series (a Polymarket or Kalshi card and a Manifold one) and returns real money
+minus crowd in percentage points; it cannot check that the two questions
+resolve on the same terms, so the context names both for you to compare.
+
+Cards from live tables (`token_price_signal`, `gpu_cloud_signal`,
+`crypto_oi_signal`, `shanghai_gold_signal`, `china_futures_signal`,
+`crowd_forecast_signal`) print `trend n/a`: those sources publish no history.
+`crypto_oi_signal` never fails because one exchange is geo-blocked; it fails
+only when none of the three answers.
 
 ### Card fields
 
@@ -1101,7 +1452,8 @@ Derived cards are pure functions in `digital_oracle.cards` over those series
   source, not a flat reading.
 - `snapshot()` is standard library only (prices come from Yahoo's chart
   endpoint, not `yfinance`), takes a `timeout_seconds` (default 75) and accepts
-  aliases such as `"btc"`, `"ai"`, `"china"`, `"fed"`. An unknown topic raises
+  aliases such as `"btc"`, `"ai"`, `"china"`, `"fed"`, `"energy"`, `"shipping"`,
+  `"uranium"`. An unknown topic raises
   `ValueError`.
 
 ## gather
@@ -1131,7 +1483,7 @@ reports unfinished tasks as `TimeoutError`. `fail_fast=True` raises
 | `ProviderError` | The source refused, had nothing for that symbol, or every fallback failed |
 | `ProviderParseError` (subclass) | The source answered in a shape the parser does not recognise |
 | `HttpClientError` | Transport failure; `.status` is the HTTP code, or `None` for network errors |
-| `ImportError` | `yfinance` is missing (Yahoo prices / options only) |
+| `MissingDependencyError` (subclass of `ProviderError` and `ImportError`) | `yfinance` is missing and the call needs it: options chains only. `.install_hint` holds the one-line fix |
 
 The shared HTTP client times out after 20 s and retries network errors and
 HTTP 429 / 502 / 503 / 504 up to three times with backoff.

@@ -26,6 +26,15 @@ from digital_oracle.providers._series import Observation
 from digital_oracle.signals import SignalOutput, SignalSources
 from digital_oracle.snapshots import SnapshotResult, Topic, list_topics, resolve_topic, snapshot
 
+from tests._v2_stubs import (
+    BINANCE_451,
+    DEFAULT_FORECASTS,
+    FakeChinaFutures,
+    FakeCryptoOi,
+    FakeForecastCrowd,
+    FakeZillow,
+)
+
 # Only stubs and builders are imported — no TestCase classes, so nothing runs twice.
 from tests.test_signals import (
     Boom,
@@ -41,7 +50,8 @@ from tests.test_signals import (
 )
 
 TODAY = date(2026, 12, 9)
-TOPIC_IDS = ["recession", "fed_rates", "gold", "btc_crypto", "ai_bubble", "china_macro", "us_equities", "geopolitics"]
+TOPIC_IDS = ["recession", "fed_rates", "gold", "btc_crypto", "ai_bubble", "china_macro", "us_equities", "geopolitics",
+             "energy_shipping"]
 
 
 def a_card(card_id: str, *, as_of: str = "2026-12-08", today: date = TODAY, **kwargs) -> SignalCard:
@@ -83,7 +93,7 @@ def run_demo(signals: dict, derived: tuple = (), **kwargs) -> SnapshotResult:
 
 
 class TopicCatalogTests(unittest.TestCase):
-    def test_exactly_the_eight_preset_topics(self) -> None:
+    def test_exactly_the_nine_preset_topics(self) -> None:
         self.assertEqual([item.id for item in list_topics()], TOPIC_IDS)
         self.assertEqual(list(snapshots.TOPICS), TOPIC_IDS)
 
@@ -107,7 +117,7 @@ class TopicCatalogTests(unittest.TestCase):
     def test_list_topics_returns_a_fresh_list(self) -> None:
         listed = list_topics()
         listed.clear()
-        self.assertEqual(len(list_topics()), 8)
+        self.assertEqual(len(list_topics()), 9)
 
     def test_topics_are_immutable(self) -> None:
         with self.assertRaises(Exception):
@@ -116,8 +126,34 @@ class TopicCatalogTests(unittest.TestCase):
     def test_ai_bubble_reads_the_price_of_compute(self) -> None:
         names = resolve_topic("ai_bubble").signal_names
         self.assertEqual(names[0], "gpu_spot")
+        self.assertEqual(names[1:3], ("gpu_cloud", "token_prices"))
         for expected in ("nvda", "nvda_short", "nvda_insiders", "nasdaq_positioning"):
             self.assertIn(expected, names)
+
+    def test_v2_sources_are_wired_into_the_presets(self) -> None:
+        expected = {
+            "recession": ("crowd", "housing", "dry_bulk"),
+            "fed_rates": ("rents",),
+            "gold": ("shanghai_gold",),
+            "btc_crypto": ("perp_oi", "defi_rates", "sofr", "mining"),
+            "ai_bubble": ("gpu_cloud", "token_prices"),
+            "china_macro": ("china_futures", "shanghai_gold"),
+            "geopolitics": ("ttf_gas",),
+            "energy_shipping": ("brent", "wti", "ttf_gas", "henry_hub", "dry_bulk", "china_freight", "uranium",
+                                "uranium_miners", "tankers", "skew", "volatility", "crude_positioning"),
+        }
+        for topic_id, names in expected.items():
+            with self.subTest(topic=topic_id):
+                signal_names = resolve_topic(topic_id).signal_names
+                for name in names:
+                    self.assertIn(name, signal_names)
+        self.assertEqual(resolve_topic("energy_shipping").signal_names, expected["energy_shipping"])
+
+    def test_energy_shipping_aliases(self) -> None:
+        for alias in ("energy", "shipping", "freight", "oil", "gas", "uranium", "nuclear", "energy-shipping",
+                      "Energy Shipping", "ENERGY_SHIPPING"):
+            with self.subTest(alias=alias):
+                self.assertEqual(resolve_topic(alias).id, "energy_shipping")
 
     def test_resolve_by_id(self) -> None:
         for topic_id in TOPIC_IDS:
@@ -498,7 +534,10 @@ class OfflineEndToEndTests(unittest.TestCase):
         ids = [card.id for card in result.cards]
         self.assertEqual(
             ids,
-            ["gpu_h100_vastai", "gpu_h100_akash", "gpu_a100_vastai", "gpu_rtx4090_vastai", "yahoo_nvda",
+            ["gpu_h100_vastai", "gpu_h100_akash", "gpu_a100_vastai", "gpu_rtx4090_vastai",
+             "gpu_cloud_h100_median", "gpu_cloud_h100_min", "gpu_cloud_h200_median", "gpu_cloud_h200_min",
+             "gpu_cloud_b200_median", "gpu_cloud_b200_min", "openrouter_frontier_median",
+             "openrouter_frontier_floor", "openrouter_flagship_median", "yahoo_nvda",
              "yahoo_smh", "hl_perp_nvda", "finra_short_nvda", "form4_nvda", "cftc_tff_nq", "cboe_vix",
              "cboe_skew", "polymarket_101"],
         )
@@ -506,6 +545,8 @@ class OfflineEndToEndTests(unittest.TestCase):
         self.assertIn("contango", result.card("vix_term_structure").context)
         self.assertIn("n=16 offers", result.card("gpu_h100_vastai").summary_line)
         self.assertTrue(any(note.startswith("GPU spot caveat:") for note in result.notes))
+        self.assertTrue(any(note.startswith("GPU cloud caveat:") for note in result.notes))
+        self.assertTrue(any(note.startswith("Token price caveat:") for note in result.notes))
         self.assertEqual(result.stale_cards, [])
         self.assertIsNone(result.card("fred_bamlh0a0hym2"))  # fetched as an input only
 
@@ -514,7 +555,9 @@ class OfflineEndToEndTests(unittest.TestCase):
         self.assertEqual(result.errors, {})
         self.assertEqual(
             [card.id for card in result.cards],
-            ["fred_bamlc0a0cm", "fred_sahmrealtime", "fred_gdpnow", "fred_nfci", "cboe_vix", "polymarket_101"],
+            ["fred_bamlc0a0cm", "fred_sahmrealtime", "fred_gdpnow", "fred_nfci", "cboe_vix", "polymarket_101",
+             "manifold_m1", "manifold_m2", "zillow_zori_yoy", "zillow_zori", "zillow_zhvi_yoy", "zillow_zhvi",
+             "real_dry_bulk"],
         )
         self.assertEqual(
             [card.id for card in result.derived_cards],
@@ -556,6 +599,85 @@ class OfflineEndToEndTests(unittest.TestCase):
             [card.id for card in gold.derived_cards],
             ["real_yield_10y", "breakeven_10y", "gold_silver", "copper_gold"],
         )
+
+    def test_energy_shipping_snapshot(self) -> None:
+        result = snapshot("energy_shipping", sources=realistic_sources())
+        self.assertEqual(result.errors, {})
+        self.assertEqual(
+            [card.id for card in result.cards],
+            ["yahoo_bzf", "yahoo_clf", "real_ttf", "yahoo_ngf", "real_dry_bulk", "cn_fut_ec", "cn_fut_sc",
+             "real_uranium", "yahoo_ura", "yahoo_bwet", "real_skew", "cboe_vix", "cftc_cot_crude_oil"],
+        )
+        self.assertEqual([card.id for card in result.derived_cards], ["vix_term_structure", "brent_wti_spread"])
+        self.assertEqual(result.card("real_ttf").unit, "EUR/MWh")
+        self.assertEqual(result.card("yahoo_ngf").unit, "USD/MMBtu")
+        self.assertEqual(result.card("cn_fut_ec").unit, "pts")
+        self.assertEqual(result.card("cn_fut_sc").unit, "CNY/bbl")
+        self.assertEqual(result.card("brent_wti_spread").unit, "USD")
+        self.assertEqual(result.stale_cards, [])
+
+    def test_brent_wti_spread_reads_the_two_crude_legs(self) -> None:
+        yahoo = FakeYahooClient({"BZ=F": [80.0] * 39 + [84.0], "CL=F": [76.0] * 40}, default=[100.0] * 40)
+        result = snapshot("energy_shipping", sources=realistic_sources(yahoo_client=yahoo))
+        spread = result.card("brent_wti_spread")
+        self.assertAlmostEqual(spread.latest, 8.0)
+        self.assertAlmostEqual(spread.delta_7d, 4.0)
+        self.assertEqual(spread.direction, "rising")
+
+    def test_v2_cards_in_the_other_topics(self) -> None:
+        crypto = snapshot("btc_crypto", sources=realistic_sources())
+        for card_id in ("crypto_oi_btc", "crypto_oi_funding_btc", "defi_stable_supply_apy", "btc_hashrate",
+                        "btc_difficulty_next", "btc_fee_fastest"):
+            self.assertIsNotNone(crypto.card(card_id), card_id)
+        self.assertEqual([card.id for card in crypto.derived_cards], ["us_net_liquidity", "defi_sofr_spread"])
+        spread = crypto.card("defi_sofr_spread")
+        self.assertEqual(spread.unit, "pp")
+        self.assertIn("DeFi supply APY 3.10% vs SOFR", spread.context)
+        self.assertIsNone(crypto.card("fred_sofr"), "SOFR is fetched as an input only")
+        gold = snapshot("gold", sources=realistic_sources())
+        self.assertAlmostEqual(gold.card("shanghai_gold_premium").latest, 0.5)
+        self.assertAlmostEqual(gold.card("shanghai_gold_premium_usd").latest, 20.0)
+        china = snapshot("china_macro", sources=realistic_sources())
+        self.assertEqual([card.id for card in china.cards if card.id.startswith("cn_fut_")],
+                         ["cn_fut_ec", "cn_fut_lc", "cn_fut_lh", "cn_fut_rb", "cn_fut_cu"])
+        self.assertIsNotNone(china.card("sge_au9999"))
+        fed = snapshot("fed_rates", sources=realistic_sources())
+        self.assertIsNotNone(fed.card("zillow_zori_yoy"))
+        self.assertIsNone(fed.card("zillow_zhvi"), "the rates topic reads rents only")
+        self.assertIsNotNone(snapshot("geopolitics", sources=realistic_sources()).card("real_ttf"))
+
+    def test_geo_blocked_venue_degrades_the_crypto_snapshot_with_a_note(self) -> None:
+        sources = realistic_sources(crypto_oi=FakeCryptoOi(blocked=BINANCE_451))
+        result = snapshot("btc_crypto", sources=sources)
+        self.assertEqual(result.errors, {}, "a 451 from one venue is not a failed signal")
+        card = result.card("crypto_oi_btc")
+        self.assertTrue(card.context.startswith("Binance geo-blocked (451), aggregated OKX+Bybit"))
+        self.assertIn(
+            "Crypto OI (BTC, ETH, SOL): Binance geo-blocked (451), aggregated OKX+Bybit. "
+            "A total over fewer venues is not comparable with a full one.",
+            result.notes,
+        )
+
+    def test_v2_outages_are_listed_not_fatal(self) -> None:
+        sources = realistic_sources(
+            crypto_oi=FakeCryptoOi(fail=True),
+            china_futures=FakeChinaFutures(blank=("EC",)),
+            forecast_crowd=FakeForecastCrowd(DEFAULT_FORECASTS[2:]),
+            zillow=FakeZillow(fail=("zori", "zhvi")),
+        )
+        crypto = snapshot("btc_crypto", sources=sources)
+        self.assertEqual(list(crypto.errors), ["perp_oi"])
+        self.assertIsNotNone(crypto.card("btc_hashrate"))
+        energy = snapshot("energy_shipping", sources=sources)
+        self.assertEqual(energy.errors, {})
+        self.assertIsNone(energy.card("cn_fut_ec"))
+        self.assertIsNotNone(energy.card("cn_fut_sc"))
+        self.assertTrue(any(note.startswith("China futures EC dropped:") for note in energy.notes))
+        recession = snapshot("recession", sources=sources)
+        self.assertEqual(list(recession.errors), ["crowd", "housing"])
+        self.assertIn("Metaculus withholds", recession.errors["crowd"])
+        self.assertIn("UNAVAILABLE (do not guess these): crowd (RuntimeError: no open crowd forecast", recession.to_prompt())
+        self.assertIn("; housing (RuntimeError: Zillow ZORI unavailable", recession.to_prompt())
 
     def test_net_liquidity_degrades_to_the_drain_without_fed_assets(self) -> None:
         sources = realistic_sources(fred=FakeFred(fail=("WALCL",)))

@@ -23,7 +23,8 @@ from digital_oracle.cards import make_card
 from digital_oracle.snapshots import SnapshotResult, list_topics
 
 TODAY = date(2026, 12, 9)
-TOPIC_IDS = ["recession", "fed_rates", "gold", "btc_crypto", "ai_bubble", "china_macro", "us_equities", "geopolitics"]
+TOPIC_IDS = ["recession", "fed_rates", "gold", "btc_crypto", "ai_bubble", "china_macro", "us_equities", "geopolitics",
+             "energy_shipping"]
 
 
 def run_cli(*argv: str) -> tuple[int, str, str]:
@@ -64,7 +65,7 @@ def patched_snapshot(result: SnapshotResult | None = None, **kwargs):
 
 
 class TopicsCommandTests(unittest.TestCase):
-    def test_lists_all_eight_topics(self) -> None:
+    def test_lists_all_nine_topics(self) -> None:
         code, out, err = run_cli("topics")
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
@@ -240,7 +241,7 @@ class TopLevelTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", ["digital-oracle", "topics", "--json"]), \
                 contextlib.redirect_stdout(stdout):
             self.assertEqual(cli.main(), 0)
-        self.assertEqual(len(json.loads(stdout.getvalue())), 8)
+        self.assertEqual(len(json.loads(stdout.getvalue())), 9)
 
     def test_parser_program_name(self) -> None:
         self.assertEqual(cli.build_parser().prog, "digital-oracle")

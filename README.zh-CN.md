@@ -2,17 +2,17 @@
 
 <p align="center">
   <a href="https://oracle.komako.me">
-    <img src="assets/banner.svg" width="100%" alt="Digital Oracle — 别读新闻，读市场价格。24 路免 API Key 实时金融数据源。">
+    <img src="assets/banner.svg" width="100%" alt="Digital Oracle — 别读新闻，读市场价格。34 路免 API Key 实时金融数据源。">
   </a>
 </p>
 
-**给 AI Agent 用的预测市场与宏观分析 Skill。结合 24 路金融数据，对照 Polymarket、Kalshi 的赔率与债券、期货市场的定价。**
+**给 AI Agent 用的预测市场与宏观分析 Skill。结合 34 路金融数据，对照 Polymarket、Kalshi 的赔率与债券、期货市场的定价。**
 
 [![Tests (CI)](https://github.com/komako-workshop/digital-oracle/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/komako-workshop/digital-oracle/actions/workflows/ci.yml)
 [![Nightly Live Sources](https://github.com/komako-workshop/digital-oracle/actions/workflows/live-smoke.yml/badge.svg?branch=main)](https://github.com/komako-workshop/digital-oracle/actions/workflows/live-smoke.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
-[![Providers](https://img.shields.io/badge/数据源-24-orange.svg)](#数据源一览)
+[![Providers](https://img.shields.io/badge/数据源-34-orange.svg)](#数据源一览)
 [![API keys](https://img.shields.io/badge/API%20Key-不需要-brightgreen.svg)](#数据源一览)
 [![Works with](https://img.shields.io/badge/适用于-Claude%20Code%20%7C%20Cursor%20%7C%20Codex%20%7C%20OpenClaw%20%7C%20Gemini%20CLI-8A2BE2.svg)](#安装)
 
@@ -24,6 +24,72 @@ Agent 先核对合约的截止日和结算规则，再比较价格。信号卡�
 
 ## 安装
 
+三种接入方式，全部免费，都不需要 API Key，也不需要第三方包。
+
+| | 方式 | 适合 | 要做什么 |
+|---|---|---|---|
+| **1** | [远端托管 MCP](#1-远端托管-mcp免安装) | 一分钟试用：Claude、Cursor、OpenClaw | 填一个 URL |
+| **2** | [本地 MCP Server](#2-本地-mcp-server一行启动) | 任何 MCP 客户端，数据请求从你自己的网络发出 | 一行 `uvx` |
+| **3** | [Agent Skill / 命令行](#3-agent-skill--命令行) | 完整方法论：证据分级、信号地图、报告规范 | `npx skills add` |
+
+方式 1 和 2 把数据作为工具交给 Agent。方式 3 多一份 [`SKILL.md`](SKILL.md)，教 Agent 怎样从这些数据推理出概率。可以同时用。
+
+### 1. 远端托管 MCP：免安装
+
+在客户端添加远程 MCP 服务器的地方填入这个地址（Claude：设置 → Connectors；Cursor 和 OpenClaw：MCP 设置）：
+
+```text
+https://oracle.komako.me/mcp
+```
+
+> **随 v2.0 开放。** 这是一个免费、有限流的测试端点，和 v2.0 版本一同上线。在它开通之前请用方式 2：同一个服务，跑在你自己的机器上。
+
+### 2. 本地 MCP Server：一行启动
+
+```bash
+uvx --from git+https://github.com/komako-workshop/digital-oracle digital-oracle mcp
+```
+
+这就是完整的服务：只用标准库，没有 SDK，不会再下载别的东西。把它加进任何支持标准 `mcpServers` 配置的客户端（Claude Desktop、Cursor、OpenClaw 等）：
+
+```json
+{
+  "mcpServers": {
+    "digital-oracle": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/komako-workshop/digital-oracle", "digital-oracle", "mcp"]
+    }
+  }
+}
+```
+
+<details>
+<summary>Claude Code、Codex，以及不用 <code>uvx</code> 的启动方式</summary>
+
+**Claude Code**
+
+```bash
+claude mcp add digital-oracle -- uvx --from git+https://github.com/komako-workshop/digital-oracle digital-oracle mcp
+```
+
+**Codex**（`~/.codex/config.toml`）
+
+```toml
+[mcp_servers.digital-oracle]
+command = "uvx"
+args = ["--from", "git+https://github.com/komako-workshop/digital-oracle", "digital-oracle", "mcp"]
+```
+
+**从仓库目录或 `pip install` 之后启动：** 命令是 `digital-oracle mcp`（或 `python -m digital_oracle mcp`），把它填进 `command` / `args` 即可。
+
+**期权链**是唯一需要额外包的功能。在 `uvx` 后面加 `--with yfinance` 就能启用；其余功能（包括 Yahoo 价格历史）不装也能用。
+
+</details>
+
+Agent 拿到的工具见 [MCP Server](#mcp-server)。
+
+### 3. Agent Skill / 命令行
+
 ```bash
 npx skills add komako-workshop/digital-oracle
 ```
@@ -31,7 +97,7 @@ npx skills add komako-workshop/digital-oracle
 这一条命令适用于 Claude Code、Cursor、Codex、Gemini CLI 及[其他 Agent](https://skills.sh)。加 `-a claude-code`（或别的 agent 名）只装给某一个，加 `-g` 装到全局。
 
 <details>
-<summary>其他安装方式</summary>
+<summary>Skill 的其他安装方式</summary>
 
 **OpenClaw**
 
@@ -51,9 +117,27 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 
 </details>
 
-**前置依赖：** Python 3.10+。24 个数据源里有 22 个只用标准库，信号卡、主题快照和命令行也都只用标准库。`YahooPriceProvider` 的价格历史与 `YFinanceProvider` 的期权链需要一个额外的包，skill 会用 [`uv`](https://docs.astral.sh/uv/) 临时提供（`uv run --no-project --with yfinance …`，`--no-project` 让 `uv` 不在 skill 目录里建 `.venv`），直接 `pip install yfinance` 也可以。
+**前置依赖：** Python 3.10+。34 个数据源里有 32 个只用标准库，信号卡、主题快照、命令行和 MCP Server 也都只用标准库。只有两个 Yahoo 数据源会用到第三方包，其中真正离不开它的只有一个：`YahooPriceProvider` 装了 `yfinance` 就用它，没装会自动改用 Yahoo 免 Key 的 chart 接口；`YFinanceProvider` 的期权链则必须有它。skill 会用 [`uv`](https://docs.astral.sh/uv/) 临时提供（`uv run --no-project --with yfinance …`，`--no-project` 让 `uv` 不在 skill 目录里建 `.venv`），直接 `pip install yfinance` 也可以。
 
 不通过 Agent、只想要 Python 包和 `digital-oracle` 命令？见 [Python 包与命令行](#python-包与命令行)。
+
+## v2.0.0 新增了什么
+
+**真实世界价格图谱。** v1.2 读的是金融市场在给什么定价；v2.0 把这些市场争论的东西本身的价格也接了进来：一个 GPU 小时、一百万 token、一个去鹿特丹的集装箱、一兆瓦时天然气、上海的一盎司黄金、一个月的房租。
+
+- **内置 MCP Server。** `digital-oracle mcp` 把主题快照、全部 34 个数据源和跨平台预测市场搜索提供给任何 MCP 客户端，支持 stdio 和 Streamable HTTP，只用标准库。见[安装](#安装)和 [MCP Server](#mcp-server)。
+- **上手不需要任何可选包。** 没装 `yfinance` 时，`YahooPriceProvider` 会改用 Yahoo 免 Key 的 chart 接口，不再报错；`YFinanceProvider`（期权链）则用一行话说明该装什么。
+- **新增 10 个免 Key 数据源（24 → 34）。** 详见[数据源一览](#数据源一览)。
+  - **AI 算力与 token：** `GpuCloudProvider`（H100 / H200 / B200 在几十家云上的按需租价：最低价与中位数）、`OpenRouterProvider`（前沿大模型每百万 token 的挂牌价：中位数、地板价、旗舰档）。
+  - **加密杠杆：** `CryptoOiProvider`（OKX、Bybit、Binance 三家 BTC / ETH / SOL 永续未平仓量与按持仓加权的资金费率）、`DefiYieldsProvider`（Aave v3 / Compound v3 的 USDC、USDT 存款利率，也就是链上美元利率）、`BtcMiningProvider`（算力、下次难度调整、手续费）。
+  - **黄金与中国：** `SgeGoldProvider`（上金所 Au99.99 现货，以及按时间对齐后的沪金相对 COMEX 溢价，给出百分比和美元/盎司）、`ChinaFuturesProvider`（主力合约：`EC` 集运欧线、`LC` 碳酸锂、`LH` 生猪、`RB` 螺纹钢，另有 5 个品种）。
+  - **能源、航运、住房与群体预测：** `RealAssetsProvider`（TTF 天然气、BDRY 干散货 ETF、实物铀信托、CBOE SKEW）、`ZillowProvider`（全美租金与房价指数，带环比和同比）、`ForecastCrowdProvider`（Manifold 与 Metaculus，用来和真金白银的赔率对照）。
+- **10 个新的信号工厂和 2 张衍生卡。** `gpu_cloud_signal`、`token_price_signal`、`crypto_oi_signal`、`defi_yield_signal`、`btc_mining_signal`、`shanghai_gold_signal`、`china_futures_signal`、`real_asset_signal`、`zillow_signal`、`crowd_forecast_signal`；外加 `defi_sofr_spread_card`（链上美元利率减 SOFR）和 `forecast_gap_card`（真钱赔率减群体预测）。
+- **第 9 个预设主题 `energy_shipping`，** 新数据源也接进了 `ai_bubble`、`gold`、`btc_crypto`、`recession`、`fed_rates`、`china_macro`、`geopolitics`。见[预设主题快照](#预设主题快照)。
+- **降级是契约的一部分。** 没有哪个网络能同时访问所有加密交易所（Binance 对美国 IP 返回 HTTP 451，Bybit 返回 403），所以未平仓量聚合只加总答复了的交易所，并在每张卡上写明：`Binance geo-blocked (451), aggregated OKX+Bybit`。中国期货品种如果没有价格或没有成交量，直接剔除，绝不当成数字返回。Metaculus 不向匿名客户端公布社区预测，所以这类问题只列出、不给概率，更不会编一个。
+- **[`SKILL.md`](SKILL.md) 的信号地图扩到 34 行，** 并新增跨市场对照：GPU 现货价对云厂商挂牌价和 token 价，航运与铀的“纸面”对“实物”，沪金对 COMEX，交易所杠杆对链上利率和 SOFR，挂牌租金对利率路径，真钱对群体预测。
+
+v1.2 的所有接口照常可用，依然没有任何 API Key，新增数据源全部只用标准库。主版本号升级代表的是覆盖范围变大，不是破坏性改动。
 
 ## v1.2.2 更新
 
@@ -64,7 +148,7 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 
 - **新增 10 个免 Key 数据源（14 → 24）。** 信用利差、盈亏平衡通胀与实际利率（FRED），VIX 家族与 put/call 比（Cboe），美元流动性管道（纽约联储、财政部现金与拍卖），跨交易所资金费率与 7×24 美股永续（Hyperliquid），稳定币增发与销毁（DefiLlama），GPU 租赁现货价（Vast.ai、Akash），中国自己的市场（中国货币网、新浪、东方财富），卖空成交量（FINRA），以及由联邦基金期货推出的美联储利率路径。详见[数据源一览](#数据源一览)。
 - **原有数据源也更深了。** `CftcCotProvider.get_financial_positioning` 读取 TFF 报告——ES、NQ、ZN、ZT、DX、6J、6E、VX、BTC 期货上资管与杠杆基金各自的净持仓。`EdgarProvider.get_form4_trades` 把 Form 4 的 XML 解析成美元金额。`KalshiProvider.get_candlesticks` 与 `PolymarketProvider.get_price_history` 给出概率的 7 日、30 日走势，而不只是当前水平。
-- **重写了 [`SKILL.md`](SKILL.md)。** 按步骤走的固定剧本没有了。Agent 现在按一张 24 路信号地图选路（每个数据源读什么、什么场景先调它、多久更新、会在哪里误导你），按证据层级加权，主动找市场之间的分歧，每份报告都以证伪触发条件收尾。
+- **重写了 [`SKILL.md`](SKILL.md)。** 按步骤走的固定剧本没有了。Agent 现在按一张信号地图选路，每个数据源一行（每个数据源读什么、什么场景先调它、多久更新、会在哪里误导你），按证据层级加权，主动找市场之间的分歧，每份报告都以证伪触发条件收尾。
 - **[信号卡](#信号卡)。** 每个信号一条确定性的记录：数值、数据日期、是否过期、7 日 / 30 日变化、方向。
 - **[预设主题快照](#预设主题快照)。** `snapshot("recession")` 一次并行调用，就把 8 个常见问题各自该看的信号取齐。
 - **[Python 包与命令行](#python-包与命令行)。** `pip install .` 之后即可 `digital-oracle snapshot gold`。
@@ -175,18 +259,19 @@ SIGNAL CARDS — values, dates, changes and directions are computed deterministi
 
 ## 预设主题快照
 
-有 8 个问题被问得太频繁，信号已经替你选好了。一次调用并行取回全部数据，返回的就是信号卡：
+有 9 个问题被问得太频繁，信号已经替你选好了。一次调用并行取回全部数据，返回的就是信号卡：
 
 | 主题 | 问题 | 读哪些信号 |
 |------|------|-----------|
-| `recession` | 市场在给美国衰退定价吗？ | 曲线斜率、信用利差、萨姆规则、GDPNow、金融条件、铜金比、衰退合约 |
-| `fed_rates` | 市场给美联储定了什么价？ | 联邦基金期货路径、隔夜利率、2 年期收益率、盈亏平衡通胀、实际利率、2 年期拍卖需求、美债期货持仓、Kalshi 利率合约 |
-| `gold` | 黄金在被什么推动，交易拥挤吗？ | 金银价格、实际利率、盈亏平衡通胀、投机持仓、美元、7×24 黄金永续 |
-| `btc_crypto` | 推动加密市场的是杠杆还是真钱？ | BTC 价格、跨交易所资金费率、永续未平仓量、稳定币增发 / 销毁、DeFi TVL、CME 持仓、美元流动性 |
-| `ai_bubble` | AI 是泡沫吗？算力的价格怎么说？ | GPU 租赁价（H100 / A100 / RTX 4090）、NVDA 现货与 7×24 永续、卖空成交量、内部人卖出、纳指持仓、信用利差 |
-| `china_macro` | 中国自己的市场怎么看增长和人民币？ | 国债收益率、人民币中间价与 CNH/CNY 价差、铁矿石与螺纹钢、两融杠杆、铜、中美利差 |
+| `recession` | 市场在给美国衰退定价吗？ | 曲线斜率、信用利差、萨姆规则、GDPNow、金融条件、铜金比、衰退合约与 Manifold 群体预测、Zillow 租金与房价、干散货运价 |
+| `fed_rates` | 市场给美联储定了什么价？ | 联邦基金期货路径、隔夜利率、2 年期收益率、盈亏平衡通胀、实际利率、2 年期拍卖需求、美债期货持仓、Kalshi 利率合约、Zillow 挂牌租金 |
+| `gold` | 黄金在被什么推动，交易拥挤吗？ | 金银价格、实际利率、盈亏平衡通胀、投机持仓、美元、7×24 黄金永续、沪金相对 COMEX 的溢价 |
+| `btc_crypto` | 推动加密市场的是杠杆还是真钱？ | BTC 价格、跨交易所资金费率、OKX / Bybit / Binance 永续未平仓量、链上美元利率对 SOFR、算力与手续费、稳定币增发 / 销毁、DeFi TVL、CME 持仓、美元流动性 |
+| `ai_bubble` | AI 是泡沫吗？算力和 token 的价格怎么说？ | 现货市场的 GPU 租赁价（H100 / A100 / RTX 4090）与多云按需价（H100 / H200 / B200）、前沿大模型 token 价、NVDA 现货与 7×24 永续、卖空成交量、内部人卖出、纳指持仓、信用利差 |
+| `china_macro` | 中国自己的市场怎么看增长和人民币？ | 国债收益率、人民币中间价与 CNH/CNY 价差、铁矿石与螺纹钢、两融杠杆、铜、中美利差、集运欧线 / 碳酸锂 / 生猪 / 螺纹钢主力合约、沪金 |
 | `us_equities` | 美股风险有多紧绷？ | 标普 500、VIX 家族与期限结构、put/call、VIX 期货、标普与纳指持仓、恐惧贪婪指数、信用、流动性 |
-| `geopolitics` | 地缘风险是真被定价了，还是只在嘴上？ | 原油、黄金、军工股、尾部风险定价、美元与日元持仓、Polymarket 上的冲突合约 |
+| `geopolitics` | 地缘风险是真被定价了，还是只在嘴上？ | 原油、欧洲天然气（TTF）、黄金、军工股、尾部风险定价、美元与日元持仓、Polymarket 上的冲突合约 |
+| `energy_shipping` | 能源、运价和铀在给什么定价：供给冲击、需求，还是风平浪静？ | 布伦特与 WTI 及其价差、TTF 与 Henry Hub 天然气、干散货运价（BDRY）、集运欧线与上海原油期货、实物铀信托对铀矿股、油轮运价、SKEW 与 VIX、原油持仓 |
 
 ```python
 from digital_oracle import snapshot, list_topics
@@ -238,11 +323,11 @@ Generated 2026-12-09T20:39:24Z in 3.0s · 15 signal cards · 2 derived · 0 stal
 ```bash
 git clone https://github.com/komako-workshop/digital-oracle.git && cd digital-oracle
 pip install .                  # 核心：只用标准库，没有任何依赖
-pip install ".[yfinance]"      # 另加 YahooPriceProvider 与 YFinanceProvider（期权链）
+pip install ".[yfinance]"      # 另加 YFinanceProvider（期权链），YahooPriceProvider 也会改用 yfinance
 ```
 
 ```bash
-digital-oracle topics                          # 列出 8 个预设主题
+digital-oracle topics                          # 列出 9 个预设主题
 digital-oracle snapshot recession              # 实时信号卡，Markdown 格式
 digital-oracle snapshot gold --json            # 同样的内容，机器可读
 digital-oracle snapshot ai_bubble --prompt     # 只输出卡片行，用于提示词
@@ -251,19 +336,53 @@ digital-oracle smoke --only fred --only cboe   # 只查这几个
 digital-oracle smoke --strict --json           # 出现意料之外的非 PASS 时退出码为 1；JSON 走 stdout，表格走 stderr
 digital-oracle smoke --strict --allow-blocked --jobs 4 --check-timeout 45 --summary ledger.md   # 夜间 CI 用的形式
 digital-oracle smoke --list                    # --only 接受的数据源名称
+digital-oracle mcp                             # stdio 上的 MCP Server，给本地 Agent 用
+digital-oracle mcp --transport http --host 127.0.0.1 --port 8010   # Streamable HTTP 上的 MCP
 ```
 
 `python -m digital_oracle …` 与之等价，在仓库目录里不安装也能用。
 
+## MCP Server
+
+`digital-oracle mcp` 是一个只用标准库写成的 [Model Context Protocol](https://modelcontextprotocol.io) 服务器：stdio 上的 JSON-RPC 2.0，或 Streamable HTTP（`POST /mcp`、`GET /health`）。支持协议版本 `2024-11-05`、`2025-03-26` 和 `2025-06-18`，没有给包增加任何依赖。客户端怎么接见[安装](#安装)。
+
+每个工具都返回紧凑的 JSON，第一个字段是 `summary_line`，Agent 读一行就能判断要不要看其余内容：
+
+- **`oracle_list_topics`**：9 个预设主题，以及每个主题采集哪些信号。
+- **`oracle_snapshot`**（`topic`）：一个主题的全部内容，实时并行采集：信号卡、跨市场衍生卡、背离提示（走势和通常关系相反的信号对），以及没取到的信号。接受 `btc`、`ai-bubble`、`china` 这样的别名。
+- **`oracle_list_providers`**（`provider`）：34 个数据源各读什么、当前环境能不能调用；指定一个数据源可以看它的全部方法和参数。
+- **`oracle_signal`**（`provider`、`action`、`params`）：按名字调用任何数据源方法或信号工厂。`provider=fred, action=fred_signal, params={"series_id": "T10Y2Y"}` 返回一张信号卡；`provider=kalshi, action=list_markets, params={"series_ticker": "KXFED"}` 返回数据，原始响应已去掉，长列表已截短。
+- **`oracle_search_predictions`**（`query`、`limit`）：并行搜索 Polymarket、Kalshi（真钱）和 Manifold（虚拟币），把赔率并排列出，并提醒排在最前的结果未必是同一个问题。
+- **`oracle_history`**（`action`、`metric_id`、`market_id`、`days`）：从 SQLite 库读取已记录的价格历史。只有启动时带了 `--history-db` 且文件存在，这个工具才会出现。
+
+某个数据源失败时，结果会写明它不可用和错误原因，不会补一个数字，也不会拖垮服务。
+
+**通过 HTTP 提供服务。** HTTP 传输是无状态的，可以放在任何反向代理后面，可以直接对公网开放：
+
+```bash
+digital-oracle mcp --transport http --host 127.0.0.1 --port 8010 --allow-origin '*' --client-ip-header X-Real-IP --rate-limit-per-hour 60 --usage-log /var/log/oracle-mcp-usage.jsonl --history-db /var/lib/oracle-history/prices.sqlite
+```
+
+| 参数 | 作用 |
+|---|---|
+| `--rate-limit-per-hour N` | 每个客户端地址（IPv6 按 /64）每小时可调用工具的次数。超出后返回 HTTP 429 和 `Retry-After`。握手和 `tools/list` 不计入 |
+| `--usage-log PATH` | 每次工具调用写一行 JSON：`ts`、`tool`、`args_summary`、`ok`、`duration_ms`、`ip_hash`。不记录 IP 地址，`ip_hash` 是加盐哈希。参数只记名字、不记取值；搜索词会保留，截到 80 个字符，其中的邮箱、形似密钥的字符串和长数字会打码 |
+| `--history-db PATH` | SQLite 价格历史库（`runs`、`series_points`、`prediction_books`），只读打开。启用 `oracle_history` |
+| `--allow-origin ORIGIN` | 允许调用服务的浏览器来源（CORS）。默认只允许本机页面，这样外部网站够不到本地服务。公网端点用 `'*'` 放开。不带 `Origin` 的客户端不受影响 |
+| `--client-ip-header NAME` | 反向代理用来传客户端地址的请求头，让限流按真实客户端计数，而不是按代理计数 |
+| `--cache-ttl SECONDS` | 相同的实时调用在这段时间内直接从内存返回（默认 60 秒） |
+
+工具参考、反向代理示例和隐私细节：[references/mcp.md](references/mcp.md)（英文）。
+
 ## 数据源一览
 
-24 个数据源，全部免费，**全部不需要 API Key**。「实测」一列来自本仓库的在线冒烟测试，最近一次于 2026-12-09 在美国家庭宽带上运行；日期是那次运行中各数据源返回的最新一个数据点。
+34 个数据源，全部免费，**全部不需要 API Key**。「实测」一列来自本仓库的在线冒烟测试，日期是各数据源返回的最新一个数据点。前 24 行记录于 2026-12-09（美国家庭宽带），v2.0 新增的 10 行记录于 2026-12-16（菲律宾家庭宽带）。
 
 | Provider | 来源 | 提供什么 | 依赖 | 实测（数据日期） |
 |----------|------|---------|------|:----------------:|
 | `PolymarketProvider` | Polymarket | 事件合约、概率、盘口、全文搜索、概率历史（7 日 / 30 日走势） | 标准库 | ✅ 2026-12-09 |
 | `KalshiProvider` | Kalshi | 美国持牌合约：利率路径、衰退、CPI、指数区间、大选；日 K（7 日 / 30 日走势） | 标准库 | ✅ 2026-12-09 |
-| `YahooPriceProvider` | Yahoo Finance | 股票、ETF、外汇、期货、指数的 K 线（含 `^VIX`、`^MOVE`、美元指数） | `yfinance` | ✅ 2026-12-09 |
+| `YahooPriceProvider` | Yahoo Finance | 股票、ETF、外汇、期货、指数的 K 线（含 `^VIX`、`^MOVE`、美元指数） | `yfinance`（可选，没装时改用标准库） | ✅ 2026-12-09 |
 | `YFinanceProvider` | Yahoo Finance | 美股期权链：隐含波动率、Greeks、put/call 比、最大痛点、隐含波幅 | `yfinance` | ✅ 实时期权链 |
 | `DeribitProvider` | Deribit | 加密期货期限结构、期权链、盘口 | 标准库 | ✅ 实时 |
 | `USTreasuryProvider` | 美国财政部 | 名义与实际收益率曲线、盈亏平衡通胀 | 标准库 | ✅ 2026-12-08 |
@@ -285,6 +404,16 @@ digital-oracle smoke --list                    # --only 接受的数据源名称
 | `ChinaMacroProvider` | 中国货币网（CFETS）+ 新浪 + 东方财富 + Yahoo | 中国国债 10 年 / 1 年期收益率、人民币中间价、CNH−CNY 价差、铁矿石与螺纹钢期货、两融余额、港股通（南向）资金 | 标准库 | ✅ 2026-12-09 |
 | `FinraProvider` | FINRA Reg SHO | 任意美股代码的每日卖空成交量与占比（场外成交部分） | 标准库 | ✅ 2026-12-08 |
 | `FedFundsFuturesProvider` | CBOT 30 天联邦基金期货（Yahoo 图表接口） | 市场隐含的美联储路径：各合约月份的隐含平均利率、相对当前的 bp 变化、已定价的 25 bp 次数、7 日 / 30 日重定价 | 标准库 | ✅ 2026-12-09 |
+| `OpenRouterProvider` | OpenRouter 模型目录 | 前沿大模型每百万 token 的挂牌价（GPT、Claude、Gemini、DeepSeek、Llama、Grok、Mistral、Qwen）：中位数、地板价、旗舰档 | 标准库 | ✅ 实时价目表 |
+| `GpuCloudProvider` | UnitedCompute | 几十家云的 GPU 按需租价（H100、H200、B200、A100、RTX 4090 / 5090）：最低价、中位数、四分位、有货的云数量 | 标准库 | ✅ 2026-12-16 |
+| `CryptoOiProvider` | OKX + Bybit + Binance | BTC / ETH / SOL 永续未平仓量与按持仓加权的资金费率，只聚合当前网络能访问的交易所，并写明覆盖范围 | 标准库 | ✅ 实时（菲律宾网络可达 3 家中的 1 家） |
+| `DefiYieldsProvider` | DefiLlama yields | 以太坊上 Aave v3 与 Compound v3 的 USDC / USDT 存款利率，按存款额加权，带 7 日 / 30 日变化 | 标准库 | ✅ 每小时 |
+| `BtcMiningProvider` | mempool.space | 比特币全网算力（7 日均值）、预计下次难度调整、推荐手续费（sat/vB） | 标准库 | ✅ 2026-12-16 |
+| `SgeGoldProvider` | 东方财富（上金所）+ Yahoo 图表接口 | Au99.99 现货（元/克），以及沪金相对 COMEX 黄金的溢价（百分比与美元/盎司），两条腿按时间对齐 | 标准库 | ✅ 2026-12-16 |
+| `ChinaFuturesProvider` | 东方财富 | 中国期货主力合约：集运欧线（EC）、碳酸锂（LC）、生猪（LH）、螺纹钢（RB），以及热卷、铁矿石、焦煤、沪铜、原油 | 标准库 | ✅ 2026-12-16 |
+| `RealAssetsProvider` | Yahoo 图表接口 | TTF 天然气（欧元/兆瓦时）、BDRY 干散货 ETF、实物铀信托（SRUUF、U-UN.TO）、CBOE SKEW，均带 7 日 / 30 日变化 | 标准库 | ✅ 2026-12-15 |
+| `ZillowProvider` | Zillow Research CSV | 全美租金指数（ZORI）与房价指数（ZHVI），带环比与同比 | 标准库 | ✅ 2026-10-31（月度） |
+| `ForecastCrowdProvider` | Manifold + Metaculus | 用来对照真钱赔率的群体预测：Manifold 虚拟币市场的概率；Metaculus 的问题列表（概率不向匿名客户端公布） | 标准库 | ✅ 实时搜索 |
 
 未计入：`CMEFedWatchProvider`——CME 的反爬会拒绝自动化客户端，仅为接口兼容而保留，可用的替代是 `FedFundsFuturesProvider`（Kalshi 的 `KXFED` 则按每次议息会议给同一条路径定价）；`StooqProvider`——旧接口的别名，内部转发到 Yahoo。
 
@@ -329,10 +458,10 @@ print(result.errors)   # 没取回来的部分，按标签列出
 ## 自己验证
 
 ```bash
-python3 -m unittest discover -s tests      # 1200+ 个离线测试，不联网，几秒跑完
+python3 -m unittest discover -s tests      # 1500+ 个离线测试，不联网，几秒跑完
 digital-oracle smoke                       # 把每个 provider 的每个方法对真实上游调一遍
 python3 scripts/live_smoke.py              # 同一套检查，在仓库目录里直接跑，无需安装
-python3 scripts/regression_runner.py all   # 15 个端到端问题，130 次在线调用
+python3 scripts/regression_runner.py all   # 18 个端到端问题，149 次在线调用
 ```
 
 在线冒烟测试跑一次，就知道哪些数据源在**你的网络**下可用。如果 Agent 看起来卡住了，先跑它。每项检查落在下面一种状态：
@@ -346,9 +475,9 @@ python3 scripts/regression_runner.py all   # 15 个端到端问题，130 次在�
 | `GEO-BLOCKED` | HTTP 401 / 403 / 451，或上游拒绝自动化客户端 |
 | `UNREACHABLE` | 源站没有给出可用的响应：超时、连接被重置、DNS 失败，或者客户端重试之后网关仍然返回 HTTP 502 / 503 / 504。在机房 IP 上通常是被悄悄屏蔽；在你自己的网络上则说明对方主机挂了 |
 | `FAIL` | 其他情况：HTTP 404 或 500、意料之外的异常 |
-| `SKIPPED` | 没有安装可选依赖（`yfinance`） |
+| `SKIPPED` | 没有安装可选依赖（`yfinance`）。只有期权相关的检查需要它 |
 
-加 `--strict` 后，只要有一项不是 `PASS` 或 `SKIPPED`，退出码就是 1。唯一的例外是 `cme_fedwatch`：它预期就是 `GEO-BLOCKED`，保留探测只是为了在状态变化时能发现。2026-12-09 在美国家庭宽带上的那次运行，除这一项预期中的屏蔽外全部通过。
+加 `--strict` 后，只要有一项不是 `PASS` 或 `SKIPPED`，退出码就是 1。例外有两处。`cme_fedwatch` 预期就是 `GEO-BLOCKED`，保留探测只是为了在状态变化时能发现。另外，三家加密交易所各有一项单独的探测（`crypto_oi` 的 `okx.` / `bybit.` / `binance.get_venue(BTC)`）：每家交易所都会屏蔽某些国家，所以其中某一家出现网络类状态是被容忍的；真正必须通过的是聚合检查，它只需要一家交易所可用。2026-12-09 在美国家庭宽带上的那次运行，除这一项预期中的屏蔽外全部通过。
 
 `GEO-BLOCKED`、`RATE-LIMITED` 和 `UNREACHABLE` 描述的是跑测试的那个网络，而不是代码。加上 `--allow-blocked` 后，这三种状态不再让 `--strict` 失败；`STALE`、`SCHEMA-DRIFT` 和 `FAIL` 照样失败，通过的检查不足一半时也失败。`--jobs N` 让多个数据源并行检查，`--check-timeout 秒数` 会放弃卡住的检查，`--summary 文件` 把整次运行写成一份 Markdown 账单。依赖前一项结果的检查（盘口需要先从列表里拿到一个市场），在前一项没通过时会沿用它的状态，所以一个列表被屏蔽不会带出一串假警报。
 
@@ -361,19 +490,23 @@ python3 scripts/regression_runner.py all   # 15 个端到端问题，130 次在�
 
 ```
 digital-oracle/
-├── SKILL.md              # Skill 本体：证据层级、24 路信号地图、报告契约
+├── SKILL.md              # Skill 本体：证据层级、34 路信号地图、报告契约
 ├── pyproject.toml        # pip install . → `digital-oracle` 命令；一个可选依赖组
 ├── digital_oracle/       # Python 包（从仓库根目录导入，或 pip 安装）
 │   ├── providers/        # 一个数据源一个模块
 │   ├── cards.py          # SignalCard：确定性的数值、日期、变化量、方向
 │   ├── signals.py        # 一个信号一个函数 → 信号卡，各主题共用
 │   ├── snapshots.py      # snapshot(topic) 预设主题；录制 / 回放 HTTP 响应（测试用）
-│   ├── cli.py            # digital-oracle topics | snapshot | smoke
+│   ├── cli.py            # digital-oracle topics | snapshot | smoke | mcp
+│   ├── mcp_server.py     # MCP Server：stdio 与 Streamable HTTP，只用标准库
+│   ├── catalog.py        # 34 个数据源，整理成可按名字调用、带 JSON 说明的方法
+│   ├── predictions.py    # Polymarket + Kalshi + Manifold 并排搜索
+│   ├── history.py        # 只读的 SQLite 价格历史读取器
 │   ├── smoke.py          # 在线体检，带数据时效预算
 │   ├── http.py           # 共用 HTTP 客户端：超时、重试、错误转换
 │   ├── concurrent.py     # gather()——并行调用，容忍部分失败
 │   └── cache.py          # 进程内 TTL 缓存
-├── references/           # Provider 接口参考与符号目录
+├── references/           # Provider 接口参考、符号目录、MCP Server 指南
 ├── scripts/              # 在线冒烟测试入口、回归脚本、各 provider 演示
 ├── tests/                # 离线单元测试与 fixtures
 └── .github/workflows/    # CI（离线测试）与每晚的在线体检
@@ -387,6 +520,12 @@ digital-oracle/
 - **价格不等于真相。** 流动性差的预测市场，一个交易者就能推动。成交额低于约 10 万美元的合约只能当作弱证据。
 - **数据时效不一。** 预测市场、加密市场、永续合约和 GPU 报价是实时的；Yahoo 价格是日线（可能有延迟）；美债曲线、FRED、Cboe 与纽约联储的序列每个工作日发布一次，通常是上一个交易日的数据；FINRA 卖空成交量晚间发布；财政部现金余额滞后一到两个工作日；CFTC 持仓每周一次、滞后三天；A 股资金流与两融余额收盘后才更新；BIS 与世界银行数据滞后数月到数年。正因如此，每张信号卡都带着自己的数据日期。
 - **GPU 租赁价是一个很薄的现货市场。** 每个报价只由几十台挂牌机器决定，不包含云厂商的合约价，一家机主改价就能带动中位数。看水平时要对照卡片上的样本量 `n`，看趋势要以周为单位。目前还没有价格历史，所以这类卡片没有 7 日 / 30 日变化。
+- **Token 价和云 GPU 价都是挂牌价。** OpenRouter 和 UnitedCompute 公布的是价目表：不含企业折扣、预留容量和缓存折扣，也没有按成交量加权，两个源都没有历史，所以这些卡只有水平，没有 7 日 / 30 日变化。
+- **交易所未平仓量取决于你的网络能连上谁。** Binance 对美国 IP 返回 HTTP 451，Bybit 返回 403；别的国家会丢掉别的交易所。聚合结果会写明覆盖了哪几家，两家的合计和三家的合计不能直接比较。
+- **沪金溢价对标的是期货。** 它用在岸人民币把 Au99.99 和 COMEX 近月合约相比，所以含一点期货基差，而且是没有历史的实时报价。两条腿无法在 30 分钟内对齐时，卡片会明确标出。COMEX 这条腿来自延迟约 10 分钟的行情，行情快的时候溢价里会带几美元噪声，±0.3% 以内应视为平价。
+- **中国期货只有实时报价。** 这个接口不提供历史；北京时间 09:00 开盘前的半小时，东方财富会把没有夜盘的品种（集运欧线、碳酸锂、生猪）清空，此时它们被报告为“已剔除”，不会被猜一个数。
+- **群体预测不是钱。** Manifold 用的是虚拟币，Metaculus 靠的是声誉；Metaculus 不向匿名客户端公布社区预测，所以只能拿到问题列表。
+- **Zillow 是月度数据。** 指数在每月中旬公布上个月的数；租金指数未做季节调整，要看同比。
 - **卖空成交量不是空头持仓。** FINRA 的日度文件只覆盖场外成交，40–50% 的占比属于做市商的日常操作。要和这只股票自己近期的区间比。
 - **利率路径是月均值。** 每张联邦基金期货合约定价的是当月有效利率的**平均值**。Provider 报告的就是这个数，以及相对当前利率已定价的基点；它不像 FedWatch 那样把一个月拆成逐次会议的概率。
 - **中国数据的「记忆」很短。** 中国货币网只提供约一个月的国债收益率历史，所以当可用窗口为 25–30 天时，30 日变化用的是最早的那一行。沪深股通（北向）净买入已不再披露，返回 `None`；只有南向资金有数。

@@ -277,6 +277,25 @@ def _derive_net_liquidity(series: SeriesMap, today: _date | None) -> SignalCard 
     )
 
 
+def _derive_brent_wti(series: SeriesMap, today: _date | None) -> SignalCard | None:
+    brent, wti = _series(series, "yahoo:BZ=F"), _series(series, "yahoo:CL=F")
+    spread = _cards.combine_series([brent, wti], lambda top, bottom: top - bottom)
+    if not spread:
+        return None
+    return _cards.series_card(
+        "brent_wti_spread", "Yahoo BZ=F/CL=F", "Brent minus WTI spread", spread, "USD", today=today,
+        deadband=0.25,
+        context="seaborne crude over landlocked US crude: widening = a supply shock outside the US "
+                "or export bottlenecks, narrowing = US barrels clearing freely",
+    )
+
+
+def _derive_defi_sofr(series: SeriesMap, today: _date | None) -> SignalCard | None:
+    return _cards.defi_sofr_spread_card(
+        _series(series, "defi:stable_apy"), _series(series, "fred:SOFR"), today=today
+    )
+
+
 @dataclass(frozen=True)
 class Topic:
     id: str
@@ -300,6 +319,11 @@ def _input(symbol: str) -> SignalFn:
     return _signals.yahoo_signal(symbol, symbol, card=False)
 
 
+def _real(symbol: str) -> SignalFn:
+    """A whitelisted real-asset proxy (TTF gas, dry bulk, uranium, SKEW)."""
+    return _signals.real_asset_signal(symbol)
+
+
 def _build_topics() -> dict[str, Topic]:
     fred = _signals.fred_signal
     topics = [
@@ -308,7 +332,8 @@ def _build_topics() -> dict[str, Topic]:
             title="US recession risk",
             question="Is a US recession being priced?",
             description="Curve slope, credit spreads, the Sahm rule, GDPNow, financial conditions, "
-                        "copper/gold and the recession contract.",
+                        "copper/gold, dry-bulk freight, Zillow rents and home values, and the recession "
+                        "contract set against the crowd forecast.",
             signals={
                 "curve": fred("T10Y2Y", card=False),
                 "hy_oas": fred("BAMLH0A0HYM2", card=False),
@@ -322,6 +347,9 @@ def _build_topics() -> dict[str, Topic]:
                 "hyg": _input("HYG"),
                 "ief": _input("IEF"),
                 "polymarket": _signals.polymarket_signal("US recession", label="Recession market", max_markets=2),
+                "crowd": _signals.crowd_forecast_signal("US recession", label="Recession crowd forecast"),
+                "housing": _signals.zillow_signal(),
+                "dry_bulk": _real("BDRY"),
             },
             derived=(_derive_2s10s, _derive_hy_oas, _derive_vix_term, _derive_copper_gold, _derive_hyg_ief),
         ),
@@ -330,7 +358,8 @@ def _build_topics() -> dict[str, Topic]:
             title="Fed policy path",
             question="What is the market pricing for the Fed?",
             description="Fed funds futures path, overnight rates, the 2-year yield, breakevens, real "
-                        "yields, 2Y auction demand, Treasury positioning and the Kalshi Fed market.",
+                        "yields, 2Y auction demand, Treasury positioning, Zillow asking rents (shelter "
+                        "inflation ahead of the CPI) and the Kalshi Fed market.",
             signals={
                 "fed_path": _signals.fed_path_signal(),
                 "liquidity": _signals.nyfed_liquidity_signal(),
@@ -343,6 +372,7 @@ def _build_topics() -> dict[str, Topic]:
                 "positioning_2y": _signals.cftc_tff_signal("ZT"),
                 "kalshi": _signals.kalshi_signal("KXFED", label="Kalshi Fed funds"),
                 "polymarket": _signals.polymarket_signal("Fed decision", label="Fed market", max_markets=2),
+                "rents": _signals.zillow_signal(home_values=False),
             },
             derived=(_derive_2s10s, _derive_breakeven, _derive_real_yield),
         ),
@@ -350,8 +380,8 @@ def _build_topics() -> dict[str, Topic]:
             id="gold",
             title="Gold",
             question="What is driving gold, and is the move crowded?",
-            description="Gold and silver prices, real yields, breakevens, speculative positioning, "
-                        "the dollar and the 24x7 gold perpetual.",
+            description="Gold and silver prices, the Shanghai premium over COMEX, real yields, "
+                        "breakevens, speculative positioning, the dollar and the 24x7 gold perpetual.",
             signals={
                 "gold": _price("GC=F", "Gold futures (front month)"),
                 "silver": _price("SI=F", "Silver futures (front month)"),
@@ -361,6 +391,7 @@ def _build_topics() -> dict[str, Topic]:
                 "cot_gold": _signals.cftc_cot_signal("GOLD"),
                 "dollar_positioning": _signals.cftc_tff_signal("DX"),
                 "gold_perp": _signals.hyperliquid_perp_signal("GOLD", title="Gold perpetual (24x7) mark price"),
+                "shanghai_gold": _signals.shanghai_gold_signal(),
             },
             derived=(_derive_real_yield, _derive_breakeven, _derive_gold_silver, _derive_copper_gold),
         ),
@@ -368,8 +399,9 @@ def _build_topics() -> dict[str, Topic]:
             id="btc_crypto",
             title="Bitcoin & crypto",
             question="Is leverage or real money driving crypto?",
-            description="BTC price, cross-exchange funding, perp open interest, stablecoin mint/burn, "
-                        "DeFi TVL, CME positioning and dollar liquidity.",
+            description="BTC price, cross-exchange funding, aggregated perp open interest (OKX, Bybit, "
+                        "Binance), on-chain dollar lending rates against SOFR, hashrate and fees, "
+                        "stablecoin mint/burn, DeFi TVL, CME positioning and dollar liquidity.",
             signals={
                 "btc": _price("BTC-USD", "Bitcoin spot"),
                 "funding": _signals.hyperliquid_funding_signal(("BTC", "ETH", "SOL")),
@@ -381,17 +413,24 @@ def _build_topics() -> dict[str, Topic]:
                 "tga": _signals.tga_signal(),
                 "fed_assets": fred("WALCL", card=False),
                 "polymarket": _signals.polymarket_signal("What price will Bitcoin hit", label="Bitcoin market", max_markets=2),
+                "perp_oi": _signals.crypto_oi_signal(("BTC", "ETH", "SOL")),
+                "defi_rates": _signals.defi_yield_signal(),
+                "sofr": fred("SOFR", card=False),
+                "mining": _signals.btc_mining_signal(),
             },
-            derived=(_derive_net_liquidity,),
+            derived=(_derive_net_liquidity, _derive_defi_sofr),
         ),
         Topic(
             id="ai_bubble",
             title="AI bubble",
-            question="Is AI a bubble? What does the price of compute say?",
-            description="Live GPU rental prices (H100 / A100 / RTX 4090), NVDA price and 24x7 perp, "
-                        "short-sale pressure, insider selling, Nasdaq positioning and credit spreads.",
+            question="Is AI a bubble? What do the prices of compute and of a token say?",
+            description="Live GPU rental prices on the spot marketplaces (H100 / A100 / RTX 4090) and "
+                        "across clouds (H100 / H200 / B200), frontier LLM token prices, NVDA price and "
+                        "24x7 perp, short-sale pressure, insider selling, Nasdaq positioning and credit spreads.",
             signals={
                 "gpu_spot": _signals.gpu_spot_signal(),
+                "gpu_cloud": _signals.gpu_cloud_signal(),
+                "token_prices": _signals.token_price_signal(),
                 "nvda": _price("NVDA", "NVIDIA share price"),
                 "smh": _price("SMH", "Semiconductor ETF (SMH)"),
                 "nvda_perp": _signals.hyperliquid_perp_signal("NVDA", title="NVDA perpetual (24x7) mark price"),
@@ -408,10 +447,13 @@ def _build_topics() -> dict[str, Topic]:
             id="china_macro",
             title="China macro",
             question="What are China's own markets saying about growth and the yuan?",
-            description="CGB yields, the yuan fixing and CNH/CNY spread, iron ore and rebar, margin "
-                        "leverage, copper and the CN-US yield gap.",
+            description="CGB yields, the yuan fixing and CNH/CNY spread, iron ore and rebar, the main "
+                        "contracts for container freight, lithium, hogs and Shanghai copper, the Shanghai "
+                        "gold premium, margin leverage, copper and the CN-US yield gap.",
             signals={
                 "china": _signals.china_macro_signal(),
+                "china_futures": _signals.china_futures_signal(("EC", "LC", "LH", "RB", "CU")),
+                "shanghai_gold": _signals.shanghai_gold_signal(),
                 "ust_10y": fred("DGS10"),
                 "copper": _price("HG=F", "Copper futures (front month)"),
                 "china_etf": _price("FXI", "China large-cap ETF (FXI)"),
@@ -448,10 +490,11 @@ def _build_topics() -> dict[str, Topic]:
             id="geopolitics",
             title="Geopolitical risk",
             question="Is geopolitical risk being priced, or just talked about?",
-            description="Oil, gold, defense stocks, tail-risk pricing, dollar and yen positioning, and "
-                        "the conflict contracts on Polymarket.",
+            description="Oil, European gas, gold, defense stocks, tail-risk pricing, dollar and yen "
+                        "positioning, and the conflict contracts on Polymarket.",
             signals={
                 "brent": _price("BZ=F", "Brent crude futures (front month)"),
+                "ttf_gas": _real("TTF=F"),
                 "gold": _price("GC=F", "Gold futures (front month)"),
                 "silver": _input("SI=F"),
                 "copper": _input("HG=F"),
@@ -463,6 +506,29 @@ def _build_topics() -> dict[str, Topic]:
                 "polymarket_taiwan": _signals.polymarket_signal("China Taiwan", label="Taiwan market"),
             },
             derived=(_derive_vix_term, _derive_gold_silver, _derive_copper_gold),
+        ),
+        Topic(
+            id="energy_shipping",
+            title="Energy, shipping & nuclear",
+            question="What are energy, freight and uranium pricing: supply shock, demand, or calm?",
+            description="Brent and WTI, European (TTF) and US gas, dry-bulk freight, the Shanghai "
+                        "container-freight and crude contracts, physical uranium, crude positioning and "
+                        "tail-risk pricing.",
+            signals={
+                "brent": _price("BZ=F", "Brent crude futures (front month)"),
+                "wti": _price("CL=F", "WTI crude futures (front month)"),
+                "ttf_gas": _real("TTF=F"),
+                "henry_hub": _price("NG=F", "Henry Hub natural gas futures (front month)", unit="USD/MMBtu"),
+                "dry_bulk": _real("BDRY"),
+                "china_freight": _signals.china_futures_signal(("EC", "SC")),
+                "uranium": _real("SRUUF"),
+                "uranium_miners": _price("URA", "Uranium miners ETF (URA)"),
+                "tankers": _price("BWET", "Crude tanker freight futures ETF (BWET)"),
+                "skew": _real("^SKEW"),
+                "volatility": _signals.cboe_volatility_signal(indexes=("VIX",)),
+                "crude_positioning": _signals.cftc_cot_signal("CRUDE OIL"),
+            },
+            derived=(_derive_vix_term, _derive_brent_wti),
         ),
     ]
     return {topic.id: topic for topic in topics}
@@ -478,6 +544,9 @@ _TOPIC_ALIASES = {
     "equities": "us_equities", "stocks": "us_equities", "spx": "us_equities", "sp500": "us_equities",
     "geopolitical": "geopolitics", "war": "geopolitics",
     "xau": "gold",
+    "energy": "energy_shipping", "shipping": "energy_shipping", "freight": "energy_shipping",
+    "oil": "energy_shipping", "gas": "energy_shipping", "uranium": "energy_shipping",
+    "nuclear": "energy_shipping", "energyshipping": "energy_shipping",
 }
 
 
@@ -598,7 +667,7 @@ def snapshot(
 
     ``topic`` is one of :func:`list_topics` (``recession``, ``fed_rates``,
     ``gold``, ``btc_crypto``, ``ai_bubble``, ``china_macro``, ``us_equities``,
-    ``geopolitics``). A signal that fails or times out never fails the
+    ``geopolitics``, ``energy_shipping``). A signal that fails or times out never fails the
     snapshot: it is listed in ``errors`` and the rest is returned. Derived
     cards are computed from whatever input series did arrive.
 

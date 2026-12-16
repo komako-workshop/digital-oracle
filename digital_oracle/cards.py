@@ -15,7 +15,8 @@ failure mode. Every card carries
 
 The second half of the module builds the *derived* cross-market cards (curve
 slope, VIX term structure, copper/gold, credit proxies, CN-US spread, net
-liquidity). They are pure functions over dated observations, so the same
+liquidity, the on-chain rate against SOFR, real money against crowd
+forecasts). They are pure functions over dated observations, so the same
 inputs always give the same card.
 """
 
@@ -342,10 +343,14 @@ def align_series(
         current = parse_iso_date(iso)
         if current is None:
             continue
-        values: list[float] = []
+        # Record every leg's print for this date before judging the row: a leg
+        # that is missing today must not hide another leg's observation from
+        # the dates that follow.
         for index, lookup in enumerate(lookups):
             if iso in lookup:
                 last_seen[index] = (current, lookup[iso])
+        values: list[float] = []
+        for index in range(len(lookups)):
             seen = last_seen[index]
             if seen is None or (current - seen[0]) > timedelta(days=fills[index]):
                 break
@@ -602,3 +607,69 @@ def net_liquidity_card(
     return series_card("us_liquidity_drain", "Treasury DTS / NY Fed",
                        "US liquidity drain (TGA + ON RRP)", series, "USD",
                        max_age_days=6, context=context, today=today)
+
+
+def defi_sofr_spread_card(
+    defi_apy: Sequence[Observation],
+    sofr: Sequence[Observation],
+    *,
+    source: str = "DefiLlama yields / FRED SOFR",
+    today: date | None = None,
+) -> SignalCard | None:
+    """On-chain stablecoin supply APY minus SOFR, in percentage points.
+
+    What a dollar earns lent to crypto borrowers over what it earns lent
+    against Treasuries. The on-chain rate is set by borrowing demand alone, so
+    the spread is the price of leverage with the risk-free rate taken out.
+    """
+    series = combine_series([defi_apy, sofr], lambda defi, risk_free: defi - risk_free, max_fill_days=5)
+    if not series:
+        return None
+    level = series[-1].value
+    regime = _regime(
+        level,
+        ((-0.5, "BELOW the risk-free rate: nobody is borrowing dollars on-chain, leverage demand is dead"),
+         (1.0, "in line with the risk-free rate: little on-chain leverage demand"),
+         (4.0, "above the risk-free rate: traders are paying up to borrow dollars")),
+        "far above the risk-free rate: a leverage boom, the late stage of a crypto rally",
+    )
+    context = f"{regime}; DeFi supply APY {defi_apy[-1].value:.2f}% vs SOFR {sofr[-1].value:.2f}%"
+    return series_card("defi_sofr_spread", source, "DeFi stablecoin supply APY minus SOFR", series, "pp",
+                       max_age_days=3, context=context, today=today)
+
+
+def forecast_gap_card(
+    market: SignalCard | None,
+    crowd: SignalCard | None,
+    *,
+    card_id: str = "market_vs_crowd",
+    title: str = "Real money minus crowd forecast",
+    today: date | None = None,
+) -> SignalCard | None:
+    """Real-money probability minus a crowd forecast of the same event, in percentage points.
+
+    Both inputs are probability cards in percent (a Polymarket or Kalshi card
+    and a Manifold one). The gap is only meaningful when the two questions
+    resolve on the same terms and date, which code cannot check: the context
+    names both contracts so the reader can.
+    """
+    if market is None or crowd is None or market.latest is None or crowd.latest is None:
+        return None
+    if market.unit != "%" or crowd.unit != "%":
+        raise ValueError("forecast_gap_card needs two probability cards in percent")
+    gap = market.latest - crowd.latest
+    if abs(gap) < 5.0:
+        verdict = "money and crowd agree"
+    elif gap > 0:
+        verdict = "money prices it HIGHER than the crowd believes"
+    else:
+        verdict = "money prices it LOWER than the crowd believes"
+    dates = [value for value in (market.as_of, crowd.as_of) if value]
+    context = (
+        f"{verdict}; {market.source} {market.latest:.1f}% ({market.title[:60]}) vs "
+        f"{crowd.source} {crowd.latest:.1f}% ({crowd.title[:60]}). "
+        "Check both resolve on the same terms before reading the gap"
+    )
+    return make_card(card_id, f"{market.source} / {crowd.source}", title, gap, "pp",
+                     min(dates) if dates else None, max_age_days=min(market.max_age_days, crowd.max_age_days),
+                     deadband=5.0, context=context, today=today)
