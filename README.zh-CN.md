@@ -24,6 +24,72 @@ Agent 先核对合约的截止日和结算规则，再比较价格。信号卡�
 
 ## 安装
 
+三种接入方式，全部免费，都不需要 API Key，也不需要第三方包。
+
+| | 方式 | 适合 | 要做什么 |
+|---|---|---|---|
+| **1** | [远端托管 MCP](#1-远端托管-mcp免安装) | 一分钟试用：Claude、Cursor、OpenClaw | 填一个 URL |
+| **2** | [本地 MCP Server](#2-本地-mcp-server一行启动) | 任何 MCP 客户端，数据请求从你自己的网络发出 | 一行 `uvx` |
+| **3** | [Agent Skill / 命令行](#3-agent-skill--命令行) | 完整方法论：证据分级、信号地图、报告规范 | `npx skills add` |
+
+方式 1 和 2 把数据作为工具交给 Agent。方式 3 多一份 [`SKILL.md`](SKILL.md)，教 Agent 怎样从这些数据推理出概率。可以同时用。
+
+### 1. 远端托管 MCP：免安装
+
+在客户端添加远程 MCP 服务器的地方填入这个地址（Claude：设置 → Connectors；Cursor 和 OpenClaw：MCP 设置）：
+
+```text
+https://oracle.komako.me/mcp
+```
+
+> **随 v2.0 开放。** 这是一个免费、有限流的测试端点，和 v2.0 版本一同上线。在它开通之前请用方式 2：同一个服务，跑在你自己的机器上。
+
+### 2. 本地 MCP Server：一行启动
+
+```bash
+uvx --from git+https://github.com/komako-workshop/digital-oracle digital-oracle mcp
+```
+
+这就是完整的服务：只用标准库，没有 SDK，不会再下载别的东西。把它加进任何支持标准 `mcpServers` 配置的客户端（Claude Desktop、Cursor、OpenClaw 等）：
+
+```json
+{
+  "mcpServers": {
+    "digital-oracle": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/komako-workshop/digital-oracle", "digital-oracle", "mcp"]
+    }
+  }
+}
+```
+
+<details>
+<summary>Claude Code、Codex，以及不用 <code>uvx</code> 的启动方式</summary>
+
+**Claude Code**
+
+```bash
+claude mcp add digital-oracle -- uvx --from git+https://github.com/komako-workshop/digital-oracle digital-oracle mcp
+```
+
+**Codex**（`~/.codex/config.toml`）
+
+```toml
+[mcp_servers.digital-oracle]
+command = "uvx"
+args = ["--from", "git+https://github.com/komako-workshop/digital-oracle", "digital-oracle", "mcp"]
+```
+
+**从仓库目录或 `pip install` 之后启动：** 命令是 `digital-oracle mcp`（或 `python -m digital_oracle mcp`），把它填进 `command` / `args` 即可。
+
+**期权链**是唯一需要额外包的功能。在 `uvx` 后面加 `--with yfinance` 就能启用；其余功能（包括 Yahoo 价格历史）不装也能用。
+
+</details>
+
+Agent 拿到的工具见 [MCP Server](#mcp-server)。
+
+### 3. Agent Skill / 命令行
+
 ```bash
 npx skills add komako-workshop/digital-oracle
 ```
@@ -31,7 +97,7 @@ npx skills add komako-workshop/digital-oracle
 这一条命令适用于 Claude Code、Cursor、Codex、Gemini CLI 及[其他 Agent](https://skills.sh)。加 `-a claude-code`（或别的 agent 名）只装给某一个，加 `-g` 装到全局。
 
 <details>
-<summary>其他安装方式</summary>
+<summary>Skill 的其他安装方式</summary>
 
 **OpenClaw**
 
@@ -51,7 +117,7 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 
 </details>
 
-**前置依赖：** Python 3.10+。34 个数据源里有 32 个只用标准库，信号卡、主题快照和命令行也都只用标准库。`YahooPriceProvider` 的价格历史与 `YFinanceProvider` 的期权链需要一个额外的包，skill 会用 [`uv`](https://docs.astral.sh/uv/) 临时提供（`uv run --no-project --with yfinance …`，`--no-project` 让 `uv` 不在 skill 目录里建 `.venv`），直接 `pip install yfinance` 也可以。
+**前置依赖：** Python 3.10+。34 个数据源里有 32 个只用标准库，信号卡、主题快照、命令行和 MCP Server 也都只用标准库。只有两个 Yahoo 数据源会用到第三方包，其中真正离不开它的只有一个：`YahooPriceProvider` 装了 `yfinance` 就用它，没装会自动改用 Yahoo 免 Key 的 chart 接口；`YFinanceProvider` 的期权链则必须有它。skill 会用 [`uv`](https://docs.astral.sh/uv/) 临时提供（`uv run --no-project --with yfinance …`，`--no-project` 让 `uv` 不在 skill 目录里建 `.venv`），直接 `pip install yfinance` 也可以。
 
 不通过 Agent、只想要 Python 包和 `digital-oracle` 命令？见 [Python 包与命令行](#python-包与命令行)。
 
@@ -59,6 +125,8 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 
 **真实世界价格图谱。** v1.2 读的是金融市场在给什么定价；v2.0 把这些市场争论的东西本身的价格也接了进来：一个 GPU 小时、一百万 token、一个去鹿特丹的集装箱、一兆瓦时天然气、上海的一盎司黄金、一个月的房租。
 
+- **内置 MCP Server。** `digital-oracle mcp` 把主题快照、全部 34 个数据源和跨平台预测市场搜索提供给任何 MCP 客户端，支持 stdio 和 Streamable HTTP，只用标准库。见[安装](#安装)和 [MCP Server](#mcp-server)。
+- **上手不需要任何可选包。** 没装 `yfinance` 时，`YahooPriceProvider` 会改用 Yahoo 免 Key 的 chart 接口，不再报错；`YFinanceProvider`（期权链）则用一行话说明该装什么。
 - **新增 10 个免 Key 数据源（24 → 34）。** 详见[数据源一览](#数据源一览)。
   - **AI 算力与 token：** `GpuCloudProvider`（H100 / H200 / B200 在几十家云上的按需租价：最低价与中位数）、`OpenRouterProvider`（前沿大模型每百万 token 的挂牌价：中位数、地板价、旗舰档）。
   - **加密杠杆：** `CryptoOiProvider`（OKX、Bybit、Binance 三家 BTC / ETH / SOL 永续未平仓量与按持仓加权的资金费率）、`DefiYieldsProvider`（Aave v3 / Compound v3 的 USDC、USDT 存款利率，也就是链上美元利率）、`BtcMiningProvider`（算力、下次难度调整、手续费）。
@@ -255,7 +323,7 @@ Generated 2026-12-09T20:39:24Z in 3.0s · 15 signal cards · 2 derived · 0 stal
 ```bash
 git clone https://github.com/komako-workshop/digital-oracle.git && cd digital-oracle
 pip install .                  # 核心：只用标准库，没有任何依赖
-pip install ".[yfinance]"      # 另加 YahooPriceProvider 与 YFinanceProvider（期权链）
+pip install ".[yfinance]"      # 另加 YFinanceProvider（期权链），YahooPriceProvider 也会改用 yfinance
 ```
 
 ```bash
@@ -268,9 +336,43 @@ digital-oracle smoke --only fred --only cboe   # 只查这几个
 digital-oracle smoke --strict --json           # 出现意料之外的非 PASS 时退出码为 1；JSON 走 stdout，表格走 stderr
 digital-oracle smoke --strict --allow-blocked --jobs 4 --check-timeout 45 --summary ledger.md   # 夜间 CI 用的形式
 digital-oracle smoke --list                    # --only 接受的数据源名称
+digital-oracle mcp                             # stdio 上的 MCP Server，给本地 Agent 用
+digital-oracle mcp --transport http --host 127.0.0.1 --port 8010   # Streamable HTTP 上的 MCP
 ```
 
 `python -m digital_oracle …` 与之等价，在仓库目录里不安装也能用。
+
+## MCP Server
+
+`digital-oracle mcp` 是一个只用标准库写成的 [Model Context Protocol](https://modelcontextprotocol.io) 服务器：stdio 上的 JSON-RPC 2.0，或 Streamable HTTP（`POST /mcp`、`GET /health`）。支持协议版本 `2024-11-05`、`2025-03-26` 和 `2025-06-18`，没有给包增加任何依赖。客户端怎么接见[安装](#安装)。
+
+每个工具都返回紧凑的 JSON，第一个字段是 `summary_line`，Agent 读一行就能判断要不要看其余内容：
+
+- **`oracle_list_topics`**：9 个预设主题，以及每个主题采集哪些信号。
+- **`oracle_snapshot`**（`topic`）：一个主题的全部内容，实时并行采集：信号卡、跨市场衍生卡、背离提示（走势和通常关系相反的信号对），以及没取到的信号。接受 `btc`、`ai-bubble`、`china` 这样的别名。
+- **`oracle_list_providers`**（`provider`）：34 个数据源各读什么、当前环境能不能调用；指定一个数据源可以看它的全部方法和参数。
+- **`oracle_signal`**（`provider`、`action`、`params`）：按名字调用任何数据源方法或信号工厂。`provider=fred, action=fred_signal, params={"series_id": "T10Y2Y"}` 返回一张信号卡；`provider=kalshi, action=list_markets, params={"series_ticker": "KXFED"}` 返回数据，原始响应已去掉，长列表已截短。
+- **`oracle_search_predictions`**（`query`、`limit`）：并行搜索 Polymarket、Kalshi（真钱）和 Manifold（虚拟币），把赔率并排列出，并提醒排在最前的结果未必是同一个问题。
+- **`oracle_history`**（`action`、`metric_id`、`market_id`、`days`）：从 SQLite 库读取已记录的价格历史。只有启动时带了 `--history-db` 且文件存在，这个工具才会出现。
+
+某个数据源失败时，结果会写明它不可用和错误原因，不会补一个数字，也不会拖垮服务。
+
+**通过 HTTP 提供服务。** HTTP 传输是无状态的，可以放在任何反向代理后面，可以直接对公网开放：
+
+```bash
+digital-oracle mcp --transport http --host 127.0.0.1 --port 8010 --allow-origin '*' --client-ip-header X-Real-IP --rate-limit-per-hour 60 --usage-log /var/log/oracle-mcp-usage.jsonl --history-db /var/lib/oracle-history/prices.sqlite
+```
+
+| 参数 | 作用 |
+|---|---|
+| `--rate-limit-per-hour N` | 每个客户端地址（IPv6 按 /64）每小时可调用工具的次数。超出后返回 HTTP 429 和 `Retry-After`。握手和 `tools/list` 不计入 |
+| `--usage-log PATH` | 每次工具调用写一行 JSON：`ts`、`tool`、`args_summary`、`ok`、`duration_ms`、`ip_hash`。不记录 IP 地址，`ip_hash` 是加盐哈希。参数只记名字、不记取值；搜索词会保留，截到 80 个字符，其中的邮箱、形似密钥的字符串和长数字会打码 |
+| `--history-db PATH` | SQLite 价格历史库（`runs`、`series_points`、`prediction_books`），只读打开。启用 `oracle_history` |
+| `--allow-origin ORIGIN` | 允许调用服务的浏览器来源（CORS）。默认只允许本机页面，这样外部网站够不到本地服务。公网端点用 `'*'` 放开。不带 `Origin` 的客户端不受影响 |
+| `--client-ip-header NAME` | 反向代理用来传客户端地址的请求头，让限流按真实客户端计数，而不是按代理计数 |
+| `--cache-ttl SECONDS` | 相同的实时调用在这段时间内直接从内存返回（默认 60 秒） |
+
+工具参考、反向代理示例和隐私细节：[references/mcp.md](references/mcp.md)（英文）。
 
 ## 数据源一览
 
@@ -280,7 +382,7 @@ digital-oracle smoke --list                    # --only 接受的数据源名称
 |----------|------|---------|------|:----------------:|
 | `PolymarketProvider` | Polymarket | 事件合约、概率、盘口、全文搜索、概率历史（7 日 / 30 日走势） | 标准库 | ✅ 2026-12-09 |
 | `KalshiProvider` | Kalshi | 美国持牌合约：利率路径、衰退、CPI、指数区间、大选；日 K（7 日 / 30 日走势） | 标准库 | ✅ 2026-12-09 |
-| `YahooPriceProvider` | Yahoo Finance | 股票、ETF、外汇、期货、指数的 K 线（含 `^VIX`、`^MOVE`、美元指数） | `yfinance` | ✅ 2026-12-09 |
+| `YahooPriceProvider` | Yahoo Finance | 股票、ETF、外汇、期货、指数的 K 线（含 `^VIX`、`^MOVE`、美元指数） | `yfinance`（可选，没装时改用标准库） | ✅ 2026-12-09 |
 | `YFinanceProvider` | Yahoo Finance | 美股期权链：隐含波动率、Greeks、put/call 比、最大痛点、隐含波幅 | `yfinance` | ✅ 实时期权链 |
 | `DeribitProvider` | Deribit | 加密期货期限结构、期权链、盘口 | 标准库 | ✅ 实时 |
 | `USTreasuryProvider` | 美国财政部 | 名义与实际收益率曲线、盈亏平衡通胀 | 标准库 | ✅ 2026-12-08 |
@@ -373,7 +475,7 @@ python3 scripts/regression_runner.py all   # 18 个端到端问题，149 次在�
 | `GEO-BLOCKED` | HTTP 401 / 403 / 451，或上游拒绝自动化客户端 |
 | `UNREACHABLE` | 源站没有给出可用的响应：超时、连接被重置、DNS 失败，或者客户端重试之后网关仍然返回 HTTP 502 / 503 / 504。在机房 IP 上通常是被悄悄屏蔽；在你自己的网络上则说明对方主机挂了 |
 | `FAIL` | 其他情况：HTTP 404 或 500、意料之外的异常 |
-| `SKIPPED` | 没有安装可选依赖（`yfinance`） |
+| `SKIPPED` | 没有安装可选依赖（`yfinance`）。只有期权相关的检查需要它 |
 
 加 `--strict` 后，只要有一项不是 `PASS` 或 `SKIPPED`，退出码就是 1。例外有两处。`cme_fedwatch` 预期就是 `GEO-BLOCKED`，保留探测只是为了在状态变化时能发现。另外，三家加密交易所各有一项单独的探测（`crypto_oi` 的 `okx.` / `bybit.` / `binance.get_venue(BTC)`）：每家交易所都会屏蔽某些国家，所以其中某一家出现网络类状态是被容忍的；真正必须通过的是聚合检查，它只需要一家交易所可用。2026-12-09 在美国家庭宽带上的那次运行，除这一项预期中的屏蔽外全部通过。
 
@@ -395,12 +497,16 @@ digital-oracle/
 │   ├── cards.py          # SignalCard：确定性的数值、日期、变化量、方向
 │   ├── signals.py        # 一个信号一个函数 → 信号卡，各主题共用
 │   ├── snapshots.py      # snapshot(topic) 预设主题；录制 / 回放 HTTP 响应（测试用）
-│   ├── cli.py            # digital-oracle topics | snapshot | smoke
+│   ├── cli.py            # digital-oracle topics | snapshot | smoke | mcp
+│   ├── mcp_server.py     # MCP Server：stdio 与 Streamable HTTP，只用标准库
+│   ├── catalog.py        # 34 个数据源，整理成可按名字调用、带 JSON 说明的方法
+│   ├── predictions.py    # Polymarket + Kalshi + Manifold 并排搜索
+│   ├── history.py        # 只读的 SQLite 价格历史读取器
 │   ├── smoke.py          # 在线体检，带数据时效预算
 │   ├── http.py           # 共用 HTTP 客户端：超时、重试、错误转换
 │   ├── concurrent.py     # gather()——并行调用，容忍部分失败
 │   └── cache.py          # 进程内 TTL 缓存
-├── references/           # Provider 接口参考与符号目录
+├── references/           # Provider 接口参考、符号目录、MCP Server 指南
 ├── scripts/              # 在线冒烟测试入口、回归脚本、各 provider 演示
 ├── tests/                # 离线单元测试与 fixtures
 └── .github/workflows/    # CI（离线测试）与每晚的在线体检

@@ -5,6 +5,8 @@
     digital-oracle snapshot <topic> --json     the same, machine-readable
     digital-oracle snapshot <topic> --prompt   cards only, ready for a model prompt
     digital-oracle smoke [--only PROVIDER]     live health check of every source
+    digital-oracle mcp                         MCP server on stdio, for a local agent
+    digital-oracle mcp --transport http        MCP server over Streamable HTTP
 
 Everything a subcommand prints goes to stdout; diagnostics go to stderr, so
 ``digital-oracle snapshot gold --json | jq`` always works.
@@ -78,6 +80,12 @@ def _cmd_smoke(args: argparse.Namespace) -> int:
     return smoke.run(args)
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    from . import mcp_server
+
+    return mcp_server.run(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="digital-oracle",
@@ -113,6 +121,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_arguments(smoke_parser)
     smoke_parser.set_defaults(handler=_cmd_smoke)
+
+    mcp_parser = subparsers.add_parser(
+        "mcp",
+        help="run the Model Context Protocol server (stdio by default, or Streamable HTTP)",
+        description="Serve Digital Oracle to any MCP client: topic snapshots, the 34 keyless sources, "
+                    "prediction-market search and optional price history. Standard library only.",
+    )
+    from .mcp_server import add_arguments as add_mcp_arguments
+
+    add_mcp_arguments(mcp_parser)
+    mcp_parser.set_defaults(handler=_cmd_mcp)
     return parser
 
 

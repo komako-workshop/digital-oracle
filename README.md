@@ -24,6 +24,72 @@ Digital Oracle checks the deadlines and settlement rules before comparing prices
 
 ## Install
 
+Three ways in. All are free, and none needs an API key or a third-party package.
+
+| | Way | Best for | What you do |
+|---|---|---|---|
+| **1** | [Hosted MCP](#1-hosted-mcp-nothing-to-install) | Trying it in a minute: Claude, Cursor, OpenClaw | Paste one URL |
+| **2** | [Local MCP server](#2-local-mcp-server-one-line) | Any MCP client, on your own network | One `uvx` line |
+| **3** | [Agent skill / CLI](#3-agent-skill--cli) | The full method: evidence tiers, the signal atlas, the report contract | `npx skills add` |
+
+Ways 1 and 2 give your agent the data as tools. Way 3 adds [`SKILL.md`](SKILL.md), which teaches it how to reason from that data to a probability. They combine well.
+
+### 1. Hosted MCP: nothing to install
+
+Paste this URL where your client adds a remote MCP server (Claude: Settings → Connectors; Cursor and OpenClaw: MCP settings):
+
+```text
+https://oracle.komako.me/mcp
+```
+
+> **Opening with v2.0.** This is a free, rate-limited test endpoint that goes live alongside the v2.0 release. Until it answers, use way 2: it is the same server, running on your machine.
+
+### 2. Local MCP server: one line
+
+```bash
+uvx --from git+https://github.com/komako-workshop/digital-oracle digital-oracle mcp
+```
+
+That is the whole server: standard library only, no SDK, nothing else downloaded. Add it to any client that takes the standard `mcpServers` block (Claude Desktop, Cursor, OpenClaw and others):
+
+```json
+{
+  "mcpServers": {
+    "digital-oracle": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/komako-workshop/digital-oracle", "digital-oracle", "mcp"]
+    }
+  }
+}
+```
+
+<details>
+<summary>Claude Code, Codex, and running without <code>uvx</code></summary>
+
+**Claude Code**
+
+```bash
+claude mcp add digital-oracle -- uvx --from git+https://github.com/komako-workshop/digital-oracle digital-oracle mcp
+```
+
+**Codex** (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.digital-oracle]
+command = "uvx"
+args = ["--from", "git+https://github.com/komako-workshop/digital-oracle", "digital-oracle", "mcp"]
+```
+
+**From a checkout or a `pip install`** the command is `digital-oracle mcp` (or `python -m digital_oracle mcp`); use that as `command` / `args`.
+
+**Options chains** are the one thing that needs a package. Add `--with yfinance` after `uvx` to enable them; everything else, including Yahoo price history, works without it.
+
+</details>
+
+The tools your agent gets are described under [MCP server](#mcp-server).
+
+### 3. Agent skill / CLI
+
 ```bash
 npx skills add komako-workshop/digital-oracle
 ```
@@ -31,7 +97,7 @@ npx skills add komako-workshop/digital-oracle
 That one command works for Claude Code, Cursor, Codex, Gemini CLI and [other agents](https://skills.sh) — add `-a claude-code` (or another agent name) to target one, `-g` to install for every project.
 
 <details>
-<summary>Other ways to install</summary>
+<summary>Other ways to install the skill</summary>
 
 **OpenClaw**
 
@@ -51,7 +117,7 @@ git clone https://github.com/komako-workshop/digital-oracle.git ~/.claude/skills
 
 </details>
 
-**Requirements:** Python 3.10+. Thirty-two of the thirty-four providers — and all signal cards, topic snapshots and the CLI — run on the standard library alone. Price history through `YahooPriceProvider` and options chains through `YFinanceProvider` need one package — the skill uses [`uv`](https://docs.astral.sh/uv/) to supply it on the fly (`uv run --no-project --with yfinance …`, where `--no-project` stops `uv` from building a `.venv` inside the skill folder); `pip install yfinance` works too.
+**Requirements:** Python 3.10+. Thirty-two of the thirty-four providers — and all signal cards, topic snapshots, the CLI and the MCP server — run on the standard library alone. The two Yahoo providers are the only ones that touch a third-party package, and only one of them needs it: `YahooPriceProvider` uses `yfinance` when it is installed and otherwise falls back to Yahoo's keyless chart endpoint on its own; options chains through `YFinanceProvider` do need it. The skill uses [`uv`](https://docs.astral.sh/uv/) to supply it on the fly (`uv run --no-project --with yfinance …`, where `--no-project` stops `uv` from building a `.venv` inside the skill folder); `pip install yfinance` works too.
 
 Want the Python package and the `digital-oracle` command without an agent? See [Python package & CLI](#python-package--cli).
 
@@ -59,6 +125,8 @@ Want the Python package and the `digital-oracle` command without an agent? See [
 
 **The real-world price atlas.** v1.2 read what financial markets price. v2.0 adds the prices of the things those markets are arguing about: a GPU-hour, a million tokens, a container to Rotterdam, a megawatt-hour of gas, an ounce of gold in Shanghai, a month of rent.
 
+- **A built-in MCP server.** `digital-oracle mcp` serves the snapshots, all 34 sources and a cross-venue prediction-market search to any MCP client, over stdio or Streamable HTTP, on the standard library alone. See [Install](#install) and [MCP server](#mcp-server).
+- **No optional package is required to get started.** Without `yfinance`, `YahooPriceProvider` now falls back to Yahoo's keyless chart endpoint instead of raising, and `YFinanceProvider` (options chains) fails with one line that says what to install.
 - **Ten new keyless providers (24 → 34).** See the [provider matrix](#provider-matrix).
   - **AI compute and tokens:** `GpuCloudProvider` (H100 / H200 / B200 on-demand prices across dozens of clouds: cheapest and median) and `OpenRouterProvider` (frontier LLM list prices per million tokens: median, floor, flagship tier).
   - **Crypto leverage:** `CryptoOiProvider` (BTC / ETH / SOL perp open interest and OI-weighted funding over OKX, Bybit and Binance), `DefiYieldsProvider` (Aave v3 / Compound v3 USDC and USDT supply APY: the on-chain dollar rate) and `BtcMiningProvider` (hashrate, next difficulty adjustment, fees).
@@ -255,7 +323,7 @@ The skill needs no installation beyond `npx skills add`. To use the same code as
 ```bash
 git clone https://github.com/komako-workshop/digital-oracle.git && cd digital-oracle
 pip install .                  # core: standard library only, no dependencies
-pip install ".[yfinance]"      # adds YahooPriceProvider and YFinanceProvider (options chains)
+pip install ".[yfinance]"      # adds YFinanceProvider (options chains); YahooPriceProvider then uses yfinance too
 ```
 
 ```bash
@@ -268,9 +336,43 @@ digital-oracle smoke --only fred --only cboe   # just these providers
 digital-oracle smoke --strict --json           # exit 1 on any unexpected non-PASS; JSON on stdout, table on stderr
 digital-oracle smoke --strict --allow-blocked --jobs 4 --check-timeout 45 --summary ledger.md   # the nightly CI form
 digital-oracle smoke --list                    # provider names accepted by --only
+digital-oracle mcp                             # MCP server on stdio, for a local agent
+digital-oracle mcp --transport http --host 127.0.0.1 --port 8010   # MCP over Streamable HTTP
 ```
 
 `python -m digital_oracle …` is equivalent, and works from a checkout without installing anything.
+
+## MCP server
+
+`digital-oracle mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server written against the standard library: JSON-RPC 2.0 over stdio, or Streamable HTTP (`POST /mcp`, `GET /health`). It speaks protocol revisions `2024-11-05`, `2025-03-26` and `2025-06-18`, and adds no dependency to the package. [Install](#install) shows how to connect a client.
+
+Every tool answers in compact JSON that starts with a `summary_line`, so an agent can read one line and decide whether it needs the rest:
+
+- **`oracle_list_topics`**: the nine preset topics and the signals each one gathers.
+- **`oracle_snapshot`** (`topic`): one topic's full deck, gathered live and in parallel: signal cards, derived cross-market cards, divergence hints (pairs moving against their usual relationship) and the signals that could not be fetched. Accepts aliases such as `btc`, `ai-bubble`, `china`.
+- **`oracle_list_providers`** (`provider`): the 34 sources with what each reads and whether it is callable here; name one to get its actions and parameters.
+- **`oracle_signal`** (`provider`, `action`, `params`): any provider method or signal factory, by name. `provider=fred, action=fred_signal, params={"series_id": "T10Y2Y"}` returns a card; `provider=kalshi, action=list_markets, params={"series_ticker": "KXFED"}` returns the data, with raw payloads dropped and long lists trimmed.
+- **`oracle_search_predictions`** (`query`, `limit`): Polymarket and Kalshi (real money) and Manifold (play money) searched in parallel, odds side by side, with a reminder that the top matches may not be the same question.
+- **`oracle_history`** (`action`, `metric_id`, `market_id`, `days`): recorded price history from a SQLite store. Listed only when the server was started with `--history-db` and the file exists.
+
+A source that fails is reported as unavailable with its error; it is never filled in, and it never takes the server down.
+
+**Serving it over HTTP.** The HTTP transport is stateless, so it sits behind any reverse proxy. It is built to be put on the internet:
+
+```bash
+digital-oracle mcp --transport http --host 127.0.0.1 --port 8010 --allow-origin '*' --client-ip-header X-Real-IP --rate-limit-per-hour 60 --usage-log /var/log/oracle-mcp-usage.jsonl --history-db /var/lib/oracle-history/prices.sqlite
+```
+
+| Flag | What it does |
+|---|---|
+| `--rate-limit-per-hour N` | Tool calls per client address per hour (per /64 for IPv6). Over it the answer is HTTP 429 with `Retry-After`. The handshake and `tools/list` are not charged |
+| `--usage-log PATH` | One JSON line per tool call: `ts`, `tool`, `args_summary`, `ok`, `duration_ms`, `ip_hash`. The address is never written: `ip_hash` is a salted hash. Parameter values are not logged, only their names; a search query is kept, cut to 80 characters, with e-mail addresses, key-shaped strings and long numbers masked |
+| `--history-db PATH` | A SQLite price-history store (`runs`, `series_points`, `prediction_books`), opened read-only. Enables `oracle_history` |
+| `--allow-origin ORIGIN` | Browser origins allowed to call the server (CORS). Default: loopback pages only, which is what stops a website from reaching a local server. `'*'` opens it for a public endpoint. Clients that send no `Origin` are never affected |
+| `--client-ip-header NAME` | The header your reverse proxy sets to the client address, so the rate limit counts real clients and not the proxy |
+| `--cache-ttl SECONDS` | Identical live calls are answered from memory for this long (default 60) |
+
+Tool reference, a reverse-proxy example and the privacy details: [references/mcp.md](references/mcp.md).
 
 ## Provider matrix
 
@@ -280,7 +382,7 @@ Thirty-four providers, all free, **none needs an API key**. Status is from the l
 |----------|--------|--------------|------------|:----------------:|
 | `PolymarketProvider` | Polymarket | Event contracts, probabilities, order books, full-text search, probability history (7d / 30d trend) | stdlib | ✅ 2026-12-09 |
 | `KalshiProvider` | Kalshi | US-regulated contracts: Fed path, recession, CPI, index ranges, elections; daily candlesticks (7d / 30d trend) | stdlib | ✅ 2026-12-09 |
-| `YahooPriceProvider` | Yahoo Finance | OHLCV for stocks, ETFs, FX, futures, indices (`^VIX`, `^MOVE`, DXY) | `yfinance` | ✅ 2026-12-09 |
+| `YahooPriceProvider` | Yahoo Finance | OHLCV for stocks, ETFs, FX, futures, indices (`^VIX`, `^MOVE`, DXY) | `yfinance` (optional: falls back to stdlib) | ✅ 2026-12-09 |
 | `YFinanceProvider` | Yahoo Finance | US options chains: IV, Greeks, put/call ratio, max pain, implied move | `yfinance` | ✅ live chain |
 | `DeribitProvider` | Deribit | Crypto futures term structure, option chains, order books | stdlib | ✅ real-time |
 | `USTreasuryProvider` | US Treasury | Nominal and real yield curves, breakeven inflation | stdlib | ✅ 2026-12-08 |
@@ -373,7 +475,7 @@ The live smoke tells you in one run which sources work from *your* network. Run 
 | `GEO-BLOCKED` | HTTP 401 / 403 / 451, or an upstream that refuses automated clients |
 | `UNREACHABLE` | No usable answer from the origin: timeout, connection reset, DNS, or a gateway answering HTTP 502 / 503 / 504 after the client's retries. From a datacenter address this is usually a silent block; from your own network it means the host is down |
 | `FAIL` | Anything else: HTTP 404 or 500, an unexpected exception |
-| `SKIPPED` | The optional dependency (`yfinance`) is not installed |
+| `SKIPPED` | The optional dependency (`yfinance`) is not installed. Only the options checks need it |
 
 `--strict` exits 1 when any check is not `PASS` or `SKIPPED`. There are two exceptions. `cme_fedwatch` is expected to be `GEO-BLOCKED` and is probed only so that a change is noticed. And each crypto exchange is probed on its own (`crypto_oi` `okx.` / `bybit.` / `binance.get_venue(BTC)`): every exchange fences off some country, so a network status on one of them is tolerated, while the aggregate check, which needs only one venue, has to pass. In the 2026-12-09 run from a US residential network every check passed apart from that expected block.
 
@@ -395,12 +497,16 @@ digital-oracle/
 │   ├── cards.py          # SignalCard: deterministic values, dates, deltas, direction
 │   ├── signals.py        # one function per signal → cards, shared by the topics
 │   ├── snapshots.py      # snapshot(topic) presets; record / replay HTTP for tests
-│   ├── cli.py            # digital-oracle topics | snapshot | smoke
+│   ├── cli.py            # digital-oracle topics | snapshot | smoke | mcp
+│   ├── mcp_server.py     # MCP server: stdio and Streamable HTTP, standard library only
+│   ├── catalog.py        # the 34 providers as callable, JSON-described actions
+│   ├── predictions.py    # Polymarket + Kalshi + Manifold search, side by side
+│   ├── history.py        # read-only SQLite price-history reader
 │   ├── smoke.py          # live health check with freshness budgets
 │   ├── http.py           # shared client: timeouts, retries, error translation
 │   ├── concurrent.py     # gather() — parallel calls with partial-failure tolerance
 │   └── cache.py          # in-process TTL cache
-├── references/           # provider API reference and symbol directory
+├── references/           # provider API reference, symbol directory, MCP server guide
 ├── scripts/              # live smoke wrapper, regression runner, per-provider demos
 ├── tests/                # offline unit tests and fixtures
 └── .github/workflows/    # CI (offline suite) and nightly live smoke

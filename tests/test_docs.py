@@ -11,6 +11,7 @@ import ast
 import builtins
 import dataclasses
 import inspect
+import json
 import re
 import sys
 import unittest
@@ -28,11 +29,15 @@ if str(ROOT) not in sys.path:
 
 import digital_oracle
 from digital_oracle import cards as cards_module
+from digital_oracle import mcp_server as mcp_module
 from digital_oracle import signals as signals_module
 from digital_oracle import snapshots as snapshots_module
 from digital_oracle.providers.base import SignalProvider
 
-DOCS = ("SKILL.md", "README.md", "README.zh-CN.md", "references/providers.md", "references/symbols.md")
+DOCS = (
+    "SKILL.md", "README.md", "README.zh-CN.md",
+    "references/providers.md", "references/symbols.md", "references/mcp.md",
+)
 PYTHON_BLOCK = re.compile(r"```python\n(.*?)```", re.DOTALL)
 RELATIVE_LINK = re.compile(r"\]\((?!https?://|#|mailto:)([^)#]+)(?:#[^)]*)?\)")
 
@@ -167,6 +172,7 @@ def code_vocabulary() -> set[str]:
         if inspect.isclass(owner) and dataclasses.is_dataclass(owner):
             names.update(field.name for field in dataclasses.fields(owner))
     names.update(topic.id for topic in digital_oracle.list_topics())
+    names.update(mcp_module.tool_names())  # what an agent calls when the oracle is connected over MCP
     return names
 
 
@@ -932,6 +938,168 @@ class CliAndTopicDocTests(unittest.TestCase):
                     self.assertIn(f"`{field}`", text)
 
 
+class McpDocTests(unittest.TestCase):
+    """The three ways in, and the MCP server the first two lead to."""
+
+    READMES = ("README.md", "README.zh-CN.md")
+    HOSTED_URL = "https://oracle.komako.me/mcp"
+    UVX = "uvx --from git+https://github.com/komako-workshop/digital-oracle digital-oracle mcp"
+    SKILL_INSTALL = "npx skills add komako-workshop/digital-oracle"
+    JSON_BLOCK = re.compile(r"```json\n(.*?)```", re.DOTALL)
+
+    def install_section(self, name: str) -> str:
+        text = read(name)
+        heading = "## Install\n" if name == "README.md" else "## 安装\n"
+        start = text.index(heading)
+        return text[start:text.index("\n## ", start + 1)]
+
+    def parser(self):
+        from digital_oracle import cli
+
+        return cli.build_parser()
+
+    def test_install_sections_offer_the_three_ways_in_order(self) -> None:
+        for name in self.READMES:
+            section = self.install_section(name)
+            with self.subTest(doc=name):
+                positions = [section.index(needle) for needle in (
+                    f"```text\n{self.HOSTED_URL}\n```",
+                    f"```bash\n{self.UVX}\n```",
+                    f"```bash\n{self.SKILL_INSTALL}\n```",
+                )]
+                self.assertEqual(positions, sorted(positions), "hosted MCP, then local MCP, then the skill")
+                self.assertEqual(len(re.findall(r"(?m)^### [123]\. ", section)), 3)
+
+    def test_hosted_endpoint_is_described_as_a_test_endpoint_opening_with_v2(self) -> None:
+        """The URL is not live until the release: the docs must not promise more than that."""
+        for name, phrases in (
+            ("README.md", ("Opening with v2.0", "free, rate-limited test endpoint")),
+            ("README.zh-CN.md", ("随 v2.0 开放", "免费、有限流的测试端点")),
+        ):
+            section = self.install_section(name)
+            for phrase in phrases:
+                with self.subTest(doc=name, phrase=phrase):
+                    self.assertIn(phrase, section)
+
+    def test_mcp_servers_json_is_valid_and_starts_the_real_command(self) -> None:
+        for name in self.READMES:
+            with self.subTest(doc=name):
+                blocks = [json.loads(block) for block in self.JSON_BLOCK.findall(self.install_section(name))]
+                configs = [block["mcpServers"] for block in blocks if "mcpServers" in block]
+                self.assertEqual(len(configs), 1, "one standard mcpServers block")
+                entry = configs[0]["digital-oracle"]
+                self.assertEqual([entry["command"], *entry["args"]], self.UVX.split())
+                # What uvx runs is `digital-oracle mcp`: the CLI must accept exactly that.
+                argv = entry["args"][entry["args"].index("digital-oracle") + 1:]
+                self.assertEqual(self.parser().parse_args(argv).command, "mcp")
+
+    def test_uvx_line_names_this_repository(self) -> None:
+        # PackagingTests pins the other half: the `digital-oracle` script and an empty dependency list.
+        self.assertIn(f"git+https://github.com/{REPO_SLUG} digital-oracle mcp", self.UVX)
+
+    def test_docs_name_every_tool_and_no_other(self) -> None:
+        tools = set(mcp_module.tool_names())
+        self.assertEqual(len(tools), 6)
+        for name in (*self.READMES, "references/mcp.md"):
+            text = read(name)
+            with self.subTest(doc=name):
+                self.assertEqual(set(re.findall(r"`(oracle_[a-z_]+)`", text)), tools)
+
+    def test_documented_tool_arguments_are_in_the_schemas(self) -> None:
+        """The reference's argument tables are read by agents and people alike: check them against tools/list."""
+        server = mcp_module.OracleMcpServer(mcp_module.ServerConfig(history_db=__file__))
+        schemas = {tool["name"]: tool["inputSchema"] for tool in server.tools.definitions()}
+        self.assertEqual(set(schemas), set(mcp_module.tool_names()))
+        reference = read("references/mcp.md")
+        sections = re.split(r"(?m)^### `(oracle_[a-z_]+)`\n", reference.split("\n## Command line")[0])[1:]
+        documented = dict(zip(sections[0::2], sections[1::2]))
+        self.assertEqual(set(documented), set(schemas))
+        for tool, body in documented.items():
+            arguments = set(re.findall(r"(?m)^\| `([a-z_]+)` \| ", body))
+            with self.subTest(tool=tool):
+                self.assertEqual(arguments, set(schemas[tool].get("properties", {})))
+                for required in schemas[tool].get("required", []):
+                    self.assertRegex(body, rf"(?m)^\| `{required}` \| [a-z]+, required")
+
+    def test_documented_mcp_flags_exist(self) -> None:
+        """Every `--flag` the MCP docs mention is a real flag, and every real flag is in the reference."""
+        from digital_oracle import cli
+
+        sub = cli.build_parser()._subparsers._group_actions[0].choices["mcp"]  # type: ignore[union-attr]
+        real = {option for action in sub._actions for option in action.option_strings if option.startswith("--")}
+        real.discard("--help")
+        reference = read("references/mcp.md")
+        self.assertEqual(set(re.findall(r"(?m)^\| `(--[a-z-]+)", reference)), real)
+        for name in self.READMES:
+            text = read(name)
+            start = text.index("## MCP Server\n" if name != "README.md" else "## MCP server\n")
+            section = text[start:text.index("\n## ", start + 1)]
+            with self.subTest(doc=name):
+                mentioned = set(re.findall(r"(?<![\w-])(--[a-z][a-z-]+)", section))
+                self.assertTrue(mentioned, "the section documents the serving flags")
+                self.assertLessEqual(mentioned, real)
+
+    def test_documented_mcp_commands_parse(self) -> None:
+        checked = 0
+        for name in (*self.READMES, "references/mcp.md"):
+            for block in BASH_BLOCK.findall(read(name)) + re.findall(r"```ini\n(.*?)```", read(name), re.DOTALL):
+                for line in block.splitlines():
+                    if " mcp" not in line or "digital-oracle mcp" not in line or line.startswith(("uvx", "claude")):
+                        continue
+                    command = line[line.index("digital-oracle mcp"):].split("#")[0].replace("'*'", "*")
+                    checked += 1
+                    with self.subTest(doc=name, command=command):
+                        args = self.parser().parse_args(command.split()[1:])
+                        self.assertEqual(args.command, "mcp")
+        self.assertGreaterEqual(checked, 8)
+
+    def test_documented_protocol_revisions_and_paths_are_the_served_ones(self) -> None:
+        for name in (*self.READMES, "references/mcp.md"):
+            text = read(name)
+            for version in mcp_module.SUPPORTED_PROTOCOL_VERSIONS:
+                with self.subTest(doc=name, version=version):
+                    self.assertIn(f"`{version}`", text)
+            for needle in (f"POST {mcp_module.MCP_PATH}", f"GET {mcp_module.HEALTH_PATH}"):
+                with self.subTest(doc=name, needle=needle):
+                    self.assertIn(needle, text)
+        self.assertTrue(self.HOSTED_URL.endswith(mcp_module.MCP_PATH))
+
+    def test_documented_usage_log_fields_are_the_written_ones(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "usage.jsonl")
+            mcp_module.UsageLog(path).record(
+                tool="oracle_signal", arguments={"provider": "fred"}, ok=True, duration_ms=1.0, address="203.0.113.9",
+            )
+            line = Path(path).read_text(encoding="utf-8")
+            written = list(json.loads(line))
+        self.assertNotIn("203.0.113.9", line)
+        example = json.loads(re.search(r"```json\n(\{\"ts\".*?)\n```", read("references/mcp.md")).group(1))
+        self.assertEqual(list(example), written)
+        for name in self.READMES:
+            with self.subTest(doc=name):
+                self.assertIn("、".join(f"`{key}`" for key in written) if name != "README.md"
+                              else ", ".join(f"`{key}`" for key in written), read(name))
+
+    def test_skill_points_at_the_mcp_tools_without_becoming_longer_than_its_budget(self) -> None:
+        skill = read("SKILL.md")
+        self.assertIn("python3 -m digital_oracle mcp", skill)
+        for tool in ("oracle_snapshot", "oracle_signal", "oracle_search_predictions"):
+            with self.subTest(tool=tool):
+                self.assertIn(f"`{tool}`", skill)
+
+    def test_docs_say_price_history_works_without_yfinance(self) -> None:
+        """v2.0 made yfinance optional for price history; a doc that still says "needs" is stale."""
+        for name in DOCS:
+            for line in read(name).splitlines():
+                if "YahooPriceProvider" in line:
+                    with self.subTest(doc=name, line=line[:80]):
+                        self.assertNotRegex(line, r"(?i)YahooPriceProvider[^.|]*\bneeds? `?yfinance|# needs yfinance")
+        self.assertIn("falls back", read("README.md"))
+        self.assertIn("自动改用", read("README.zh-CN.md"))
+
+
 class WorkflowTests(unittest.TestCase):
     CI = ".github/workflows/ci.yml"
     SMOKE = ".github/workflows/live-smoke.yml"
@@ -949,6 +1117,13 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(python=version):
                 self.assertIn(f'"{version}"', text)
         self.assertNotRegex(text, r"\$\{\{\s*secrets\.", "the offline suite needs no secrets")
+
+    def test_ci_starts_the_installed_mcp_server(self) -> None:
+        """A packaging slip that breaks `digital-oracle mcp` must fail CI, not a user's client."""
+        text = read(self.CI)
+        self.assertIn("| digital-oracle mcp |", text)
+        self.assertIn('"method":"initialize"', text)
+        self.assertIn('"method":"tools/list"', text)
 
     def test_live_smoke_is_scheduled_and_keeps_its_report(self) -> None:
         text = read(self.SMOKE)

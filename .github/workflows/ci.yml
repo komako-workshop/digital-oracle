@@ -44,3 +44,26 @@ jobs:
         run: |
           digital-oracle --version
           digital-oracle topics
+
+      # Standard library only, so it must answer from this bare install. Offline:
+      # the handshake, the tool list and the topic list touch no network.
+      - name: MCP server answers on stdio
+        run: |
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"oracle_list_topics","arguments":{}}}' \
+            | digital-oracle mcp | python -c '
+          import json, sys
+          answers = {message["id"]: message for message in map(json.loads, filter(str.strip, sys.stdin))}
+          assert sorted(answers) == [1, 2, 3], answers
+          assert answers[1]["result"]["protocolVersion"] == "2025-03-26", answers[1]
+          tools = [tool["name"] for tool in answers[2]["result"]["tools"]]
+          assert "oracle_snapshot" in tools and "oracle_signal" in tools, tools
+          call = answers[3]["result"]
+          assert call["isError"] is False, call
+          topics = json.loads(call["content"][0]["text"])
+          print(len(tools), "tools:", ", ".join(tools))
+          print(topics["summary_line"])
+          '

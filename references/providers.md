@@ -1,14 +1,16 @@
 # Provider API Reference
 
-Every provider is keyless. `YahooPriceProvider` and `YFinanceProvider` need the
-`yfinance` package; the remaining thirty-two (32 of 34) use only the Python
-standard library.
+Every provider is keyless. Thirty-two (32 of 34) use only the Python standard
+library. The two Yahoo providers are the ones that touch the `yfinance`
+package: `YFinanceProvider` (options chains) needs it, and `YahooPriceProvider`
+uses it when it is installed and otherwise falls back to Yahoo's keyless chart
+endpoint.
 
 ```python
 from digital_oracle import (
     PolymarketProvider, PolymarketEventQuery,
     KalshiProvider, KalshiMarketQuery, KalshiSeriesQuery,
-    YahooPriceProvider, PriceHistoryQuery,   # needs yfinance
+    YahooPriceProvider, PriceHistoryQuery,   # yfinance optional
     YFinanceProvider, OptionsChainQuery,     # needs yfinance
     DeribitProvider, DeribitFuturesCurveQuery, DeribitOptionChainQuery,
     USTreasuryProvider, YieldCurveQuery, ExchangeRateQuery,
@@ -190,7 +192,11 @@ least 35 days if you want `delta_30d`.
 
 ## YahooPriceProvider
 
-Global OHLCV history: stocks, ETFs, FX, futures, indices. **Needs `yfinance`.**
+Global OHLCV history: stocks, ETFs, FX, futures, indices. **`yfinance` is
+optional.** With it installed the bars come from `yfinance`; without it the
+provider reads Yahoo's keyless chart endpoint over plain HTTP and returns the
+same `PriceHistory`. `yahoo.backend` says which one is in use (`"yfinance"` or
+`"yahoo-chart"`), and `history.metadata` repeats it with a one-line note.
 
 ```python
 yahoo = YahooPriceProvider()
@@ -217,6 +223,11 @@ history = yahoo.get_history(PriceHistoryQuery(
 
 FX pairs and indices report zero volume; that is normal. During market hours
 the last bar is the session in progress.
+
+The chart fallback adjusts bars for splits and dividends from Yahoo's
+`adjclose`, as `yfinance` does by default, and everything else on this page
+(intervals, `limit`, `start_date` / `end_date`) behaves the same. A refusal
+from Yahoo surfaces as `ProviderError`.
 
 ## YFinanceProvider
 
@@ -1472,7 +1483,7 @@ reports unfinished tasks as `TimeoutError`. `fail_fast=True` raises
 | `ProviderError` | The source refused, had nothing for that symbol, or every fallback failed |
 | `ProviderParseError` (subclass) | The source answered in a shape the parser does not recognise |
 | `HttpClientError` | Transport failure; `.status` is the HTTP code, or `None` for network errors |
-| `ImportError` | `yfinance` is missing (Yahoo prices / options only) |
+| `MissingDependencyError` (subclass of `ProviderError` and `ImportError`) | `yfinance` is missing and the call needs it: options chains only. `.install_hint` holds the one-line fix |
 
 The shared HTTP client times out after 20 s and retries network errors and
 HTTP 429 / 502 / 503 / 504 up to three times with backoff.

@@ -1,6 +1,9 @@
 """Yahoo Finance price history provider.
 
-Requires ``yfinance``: ``pip install yfinance``
+Uses ``yfinance`` when it is installed (``pip install yfinance``). Without it
+the provider does not fail: it falls back to Yahoo's keyless chart endpoint
+through the standard library (``_yahoo_chart.fetch_chart_bars``) and says so
+in ``PriceHistory.metadata``.
 
 Replaces the Stooq provider with Yahoo Finance as the data source for
 OHLCV price history.  Supports stocks, ETFs, futures, forex and indices.
@@ -15,8 +18,17 @@ import sys
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from .base import ProviderError, ProviderParseError, SignalProvider
+from digital_oracle.http import JsonHttpClient, UrllibJsonClient
+
+from ._yahoo_chart import fetch_chart_bars
+from .base import MissingDependencyError, ProviderError, ProviderParseError, SignalProvider
 from .prices import PriceBar, PriceHistory, PriceHistoryQuery
+
+#: ``PriceHistory.metadata["note"]`` when the standard-library fallback served the bars.
+YFINANCE_FALLBACK_NOTE = (
+    "yfinance is not installed: bars come from Yahoo's keyless chart endpoint "
+    "(standard library). Optional: pip install yfinance"
+)
 
 # Map PriceHistoryQuery interval codes to yfinance interval strings
 _INTERVAL_MAP = {"d": "1d", "w": "1wk", "m": "1mo"}
@@ -98,10 +110,12 @@ class _YFinancePriceFetcher:
         try:
             self._yf = importlib.import_module("yfinance")
         except ImportError:
-            raise ImportError(
-                "yfinance is required for YahooPriceProvider but is not installed.\n"
-                "Run the script with:  uv run --no-project --with yfinance python3 <script.py>\n"
-                "(or install it: pip install yfinance).\n"
+            raise MissingDependencyError(
+                "yfinance is not installed. Install it: pip install yfinance\n"
+                "(or run the script with:  uv run --no-project --with yfinance python3 <script.py>).\n"
+                "YahooPriceProvider() itself does not need it: it falls back to the keyless chart endpoint.",
+                package="yfinance",
+                install_hint="pip install yfinance",
             )
 
     def fetch_history(
@@ -126,6 +140,28 @@ class _YFinancePriceFetcher:
         return rows
 
 
+class _ChartPriceFetcher:
+    """Standard-library fetcher: Yahoo's keyless chart endpoint, no ``yfinance``.
+
+    Same rows as :class:`_YFinancePriceFetcher` (dividend- and split-adjusted
+    OHLCV), so the provider above it cannot tell the two apart.
+    """
+
+    backend = "yahoo-chart"
+
+    def __init__(self, http_client: JsonHttpClient | None = None) -> None:
+        self._http = http_client or UrllibJsonClient(retry_attempts=2)
+
+    def fetch_history(
+        self,
+        symbol: str,
+        *,
+        period: str,
+        interval: str,
+    ) -> list[dict[str, Any]]:
+        return fetch_chart_bars(self._http, symbol, range_=period, interval=interval)
+
+
 # ---------------------------------------------------------------------------
 # Provider
 # ---------------------------------------------------------------------------
@@ -138,15 +174,37 @@ class YahooPriceProvider(SignalProvider):
     (e.g. ``GC=F`` for gold, ``CL=F`` for crude oil, ``SPY`` for S&P 500
     ETF, ``EURUSD=X`` for EUR/USD forex).
 
-    Requires ``yfinance``: ``pip install yfinance``.
+    ``yfinance`` is optional. When it is missing the provider reads Yahoo's
+    keyless chart endpoint with the standard library instead of raising:
+    ``backend`` is then ``"yahoo-chart"`` and every ``PriceHistory.metadata``
+    carries the note. ``http_client`` is only used by that fallback.
     """
 
     provider_id = "yahoo"
     display_name = "Yahoo Finance Prices"
     capabilities = ("price_history",)
 
-    def __init__(self, *, fetcher: PriceFetcher | None = None) -> None:
-        self._fetcher: PriceFetcher = fetcher or _YFinancePriceFetcher()
+    def __init__(
+        self,
+        *,
+        fetcher: PriceFetcher | None = None,
+        http_client: JsonHttpClient | None = None,
+    ) -> None:
+        #: ``"yfinance"``, ``"yahoo-chart"`` (the stdlib fallback) or ``"custom"``.
+        self.backend: str = "custom"
+        #: Set when the fallback is active; ``None`` otherwise.
+        self.fallback_note: str | None = None
+        if fetcher is None:
+            try:
+                fetcher = _YFinancePriceFetcher()
+                self.backend = "yfinance"
+            except ImportError:
+                fetcher = _ChartPriceFetcher(http_client)
+                self.backend = "yahoo-chart"
+                self.fallback_note = YFINANCE_FALLBACK_NOTE
+        else:
+            self.backend = str(getattr(fetcher, "backend", "custom"))
+        self._fetcher: PriceFetcher = fetcher
 
     def get_history(self, query: PriceHistoryQuery) -> PriceHistory:
         interval = query.interval.lower().strip()
@@ -202,10 +260,14 @@ class YahooPriceProvider(SignalProvider):
         if query.limit is not None and query.limit >= 0:
             bars = bars[-query.limit:]
 
+        metadata: dict[str, object] = {"backend": self.backend}
+        if self.fallback_note:
+            metadata["note"] = self.fallback_note
         return PriceHistory(
             symbol=symbol,
             raw_symbol=query.symbol,
             interval=interval,
             provider_id=self.provider_id,
             bars=tuple(bars),
+            metadata=metadata,
         )
