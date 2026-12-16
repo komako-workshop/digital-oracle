@@ -50,6 +50,14 @@ class TextHttpClient(Protocol):
     def get_text(self, url: str, *, params: Mapping[str, object] | None = None) -> str: ...
 
 
+class TextPrefixHttpClient(Protocol):
+    """Clients that can read just the head of a large text file (Zillow's CSVs)."""
+
+    def get_text_prefix(
+        self, url: str, *, max_bytes: int, params: Mapping[str, object] | None = None
+    ) -> str: ...
+
+
 class JsonPostHttpClient(Protocol):
     """Clients that can POST a JSON body (Hyperliquid's ``/info`` endpoint)."""
 
@@ -152,18 +160,41 @@ class UrllibJsonClient:
         except LookupError:
             return body.decode("utf-8", errors="replace")
 
-    def _fetch(self, url: str, *, data: bytes | None = None) -> tuple[bytes, str | None]:
+    def get_text_prefix(
+        self, url: str, *, max_bytes: int, params: Mapping[str, object] | None = None
+    ) -> str:
+        """The first ``max_bytes`` of a text resource, without downloading the rest.
+
+        Sends ``Range: bytes=0-N`` and stops reading at ``max_bytes`` either
+        way, so a server that ignores the header costs one truncated read, not
+        the whole file. For multi-megabyte CSVs whose first rows are all that
+        is needed (Zillow publishes the national row first). The text may end
+        in the middle of a line: the caller decides what is complete.
+        """
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        request_url = _build_url(url, params)
+        body, charset = self._fetch(request_url, max_bytes=max_bytes)
+        try:
+            return body.decode(charset or "utf-8", errors="replace")
+        except LookupError:
+            return body.decode("utf-8", errors="replace")
+
+    def _fetch(
+        self, url: str, *, data: bytes | None = None, max_bytes: int | None = None
+    ) -> tuple[bytes, str | None]:
         """Return ``(body, charset)``, rotating through the proxy pool if one is set.
 
-        ``data`` turns the request into a JSON POST.
+        ``data`` turns the request into a JSON POST. ``max_bytes`` asks for a
+        byte range and caps the read.
         """
         if self.proxy_pool is None or not self.proxy_pool.configured:
-            return self._fetch_via(url, DIRECT, data=data)
+            return self._fetch_via(url, DIRECT, data=data, max_bytes=max_bytes)
 
         last_error: HttpClientError | None = None
         for endpoint in self.proxy_pool.candidates():
             try:
-                result = self._fetch_via(url, endpoint, data=data)
+                result = self._fetch_via(url, endpoint, data=data, max_bytes=max_bytes)
             except HttpClientError as exc:
                 # A throttle answers with a status code, so it has to burn the
                 # proxy too — otherwise rotation never kicks in for the exact
@@ -178,7 +209,7 @@ class UrllibJsonClient:
         raise HttpClientError(f"request failed (no endpoint available): {url}", url=url)
 
     def _fetch_via(
-        self, url: str, proxy: str, *, data: bytes | None = None
+        self, url: str, proxy: str, *, data: bytes | None = None, max_bytes: int | None = None
     ) -> tuple[bytes, str | None]:
         opener = build_opener(ProxyHandler({"http": proxy, "https": proxy})) if proxy else None
         attempts = max(1, self.retry_attempts)
@@ -187,6 +218,8 @@ class UrllibJsonClient:
             # urllib mutates a Request while opening it (ProxyHandler rewrites
             # .host and sets tunnel state), so every attempt gets a fresh one.
             headers = dict(self.headers)
+            if max_bytes is not None:
+                headers["Range"] = f"bytes=0-{max_bytes - 1}"
             if data is not None:
                 headers["Content-Type"] = "application/json"
                 request = Request(url, data=data, headers=headers, method="POST")
@@ -199,7 +232,8 @@ class UrllibJsonClient:
                     else urlopen(request, timeout=self.timeout_seconds)
                 )
                 with response:
-                    return response.read(), response.headers.get_content_charset()
+                    body = response.read() if max_bytes is None else response.read(max_bytes)
+                    return body, response.headers.get_content_charset()
             except HTTPError as exc:
                 status, reason = exc.code, str(exc.reason or "").strip()
                 retry_after = _retry_after_seconds(exc.headers.get("Retry-After")) if exc.headers else None

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "digital-oracle"
-version = "1.2.2"
-description = "Market-implied signals from zero-API-key sources: prediction markets, rates, credit, volatility, positioning, liquidity, crypto flows and GPU spot prices, as deterministic signal cards."
+version = "2.0.0"
+description = "Market-implied signals from 34 zero-API-key sources: prediction markets, rates, credit, volatility, positioning, liquidity, crypto leverage, and the real-world prices of compute, tokens, freight, energy, gold and rent, as deterministic signal cards."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

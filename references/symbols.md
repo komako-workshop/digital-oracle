@@ -22,7 +22,9 @@ below 50 in manias.
 | `CL=F` | WTI crude futures | Supply disruption / geopolitical conflict proxy |
 | `BZ=F` | Brent crude futures | International oil benchmark |
 | `NG=F` | US natural gas futures | North American energy balance |
-| `TTF=F` | Dutch TTF gas futures | European energy security |
+| `TTF=F` | Dutch TTF gas futures | European energy security. Quoted in EUR/MWh; `RealAssetsProvider` carries the unit |
+| `BDRY` | Dry bulk freight futures ETF | Seaborne bulk trade: a tradable Baltic Dry proxy (`RealAssetsProvider`) |
+| `BWET` | Crude tanker freight futures ETF | Tanker rates: oil on the water, rerouting and sanctions |
 
 ## Grains
 
@@ -87,8 +89,12 @@ Defensive rotation = `XLP` and `XLU` outperforming `XLY`.
 |--------|-----------|-----------------|
 | `CCJ` | Cameco | Largest listed uranium miner |
 | `UEC` | Uranium Energy Corp | US uranium |
+| `URA` | Uranium miners ETF | The equity side of the nuclear trade |
+| `SRUUF` / `U-UN.TO` | Sprott Physical Uranium Trust (USD OTC / CAD Toronto) | Holds only U3O8: a daily proxy for the uranium price (`RealAssetsProvider`) |
 
-Spot uranium has no Yahoo symbol — web search "uranium spot price".
+Spot uranium itself has no Yahoo symbol. The physical trust is the nearest daily
+price; it trades at a premium or discount to its metal. For the published spot
+level, web search "uranium spot price".
 
 ## Currencies
 
@@ -148,6 +154,29 @@ them with `.SS` (Shanghai) / `.SZ` (Shenzhen) suffixes.
 | `USDCNY=X` | USD/CNY | Capital-flow direction |
 | `SOXX` | iShares Semiconductor ETF | US read-through for A-share semiconductors |
 
+## China futures (ChinaFuturesProvider — product code)
+
+| Code | Product | What it signals |
+|------|---------|-----------------|
+| `EC` | Container freight index, Europe line (INE) | Shanghai-to-Europe box rates: goods trade, Red Sea / Suez disruption |
+| `LC` | Lithium carbonate (GFEX) | EV and energy-storage demand against mine supply |
+| `LH` | Live hogs (DCE) | The swing item in China's CPI |
+| `RB` / `HC` | Rebar / hot-rolled coil (SHFE) | Construction and manufacturing steel demand |
+| `I` / `JM` | Iron ore / coking coal (DCE) | Steelmaking inputs |
+| `CU` / `SC` | Copper (SHFE) / crude oil (INE) | The onshore side of the global benchmarks |
+
+## Compute, tokens and on-chain rates (no ticker: call the provider)
+
+| Data | Provider | What it signals |
+|------|----------|-----------------|
+| H100 / H200 / B200 on-demand price across clouds | `GpuCloudProvider` | The cloud rate card for AI compute |
+| Frontier LLM price per million tokens | `OpenRouterProvider` | Pricing power, or commoditisation, in inference |
+| BTC / ETH / SOL perp open interest and funding | `CryptoOiProvider` | Leverage standing on OKX, Bybit and Binance |
+| USDC / USDT supply APY on Aave v3 and Compound v3 | `DefiYieldsProvider` | The on-chain dollar rate, to set against SOFR |
+| Bitcoin hashrate, difficulty, fees | `BtcMiningProvider` | Miner economics and on-chain demand |
+| Au99.99 and the Shanghai premium | `SgeGoldProvider` | Chinese physical gold demand against COMEX |
+| US asking rent and home value | `ZillowProvider` | Shelter inflation ahead of the CPI |
+
 ## Still needs web search
 
 Trading data with no structured source here. Fetch with `WebSearchProvider`.
@@ -155,7 +184,7 @@ Trading data with no structured source here. Fetch with `WebSearchProvider`.
 | Data | Search phrase | What it signals |
 |------|---------------|-----------------|
 | Sovereign CDS | "[country] sovereign CDS 5 year spread" | Direct pricing of default / war risk |
-| Baltic Dry Index | "Baltic Dry Index current" | Global shipping activity |
+| Baltic Dry Index (the index level itself) | "Baltic Dry Index current" | Global shipping activity; `BDRY` and the `EC` future are the tradable proxies |
 | War risk premium | "war risk insurance premium shipping [region]" | Insurers' price for a conflict zone |
 | Uranium spot | "uranium spot price" | Nuclear fuel cycle |
 
@@ -164,4 +193,6 @@ see [providers.md](providers.md): high-yield and investment-grade OAS, breakeven
 inflation and real yields (`FredProvider`, e.g. `BAMLH0A0HYM2`), VIX3M / SKEW /
 put-call ratios (`CboeProvider`), SOFR and reverse-repo usage (`NyFedProvider`),
 the Fed funds implied path (`FedFundsFuturesProvider`), China government bond
-yields and onshore iron ore / rebar (`ChinaMacroProvider`).
+yields and onshore iron ore / rebar (`ChinaMacroProvider`). Since v2.0 the same
+is true of freight (`BDRY`, the `EC` container-freight future), a daily uranium
+proxy, European gas with its unit, GPU cloud prices and LLM token prices.

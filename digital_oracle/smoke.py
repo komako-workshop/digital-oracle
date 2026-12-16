@@ -46,6 +46,11 @@ check that returns a data date is held to a per-source freshness budget.
 CME FedWatch is expected to be GEO-BLOCKED (CME rejects automated clients); it
 is still probed so that a change in that status is noticed, but it does not
 fail ``--strict``. ``FedFundsFuturesProvider`` is the working replacement.
+
+The three crypto venues behind ``crypto_oi`` are each probed on their own
+(``okx.get_venue(BTC)`` …). Every one of them is geo-fenced somewhere, so a network
+status on a single venue is tolerated too; ``crypto_oi get_many``, which only
+needs one venue to answer, is the check that has to pass.
 """
 
 from __future__ import annotations
@@ -69,6 +74,8 @@ from . import (
     BisCreditGapQuery,
     BisProvider,
     BisRateQuery,
+    BtcMiningProvider,
+    CHINA_MAIN_CONTRACTS,
     CMEFedWatchProvider,
     CboeProvider,
     CftcCotProvider,
@@ -76,8 +83,11 @@ from . import (
     CoinGeckoMarketQuery,
     CoinGeckoPriceQuery,
     CoinGeckoProvider,
+    ChinaFuturesProvider,
     ChinaMacroProvider,
+    CryptoOiProvider,
     DefiLlamaProvider,
+    DefiYieldsProvider,
     DeribitFuturesCurveQuery,
     DeribitOptionChainQuery,
     DeribitProvider,
@@ -94,17 +104,23 @@ from . import (
     FedFundsFuturesProvider,
     FinraProvider,
     FiscalDataProvider,
+    ForecastCrowdProvider,
     FredProvider,
+    GpuCloudProvider,
     GpuSpotProvider,
     HyperliquidProvider,
     KalshiMarketQuery,
     KalshiProvider,
     KalshiSeriesQuery,
     NyFedProvider,
+    OpenRouterProvider,
     OptionsChainQuery,
     PolymarketEventQuery,
     PolymarketProvider,
     PriceHistoryQuery,
+    REAL_ASSET_SYMBOLS,
+    RealAssetsProvider,
+    SgeGoldProvider,
     StooqProvider,
     USTreasuryProvider,
     WebSearchProvider,
@@ -113,11 +129,13 @@ from . import (
     YFinanceProvider,
     YahooPriceProvider,
     YieldCurveQuery,
+    ZillowProvider,
     snapshot,
 )
 from .http import HttpClientError
 from .providers.base import ProviderParseError
 from .providers.cftc import TFF_MARKETS
+from .providers.crypto_oi import VENUES as CRYPTO_OI_VENUES
 from .providers.fred import FRED_SERIES
 
 PASS = "PASS"
@@ -135,6 +153,16 @@ EXPECTED_BLOCKED = {"cme_fedwatch"}
 #: Statuses that describe the network the smoke ran from, not the provider's
 #: code. ``--allow-blocked`` keeps them out of the exit code.
 NETWORK_STATUSES = frozenset({GEO_BLOCKED, RATE_LIMITED, UNREACHABLE})
+
+#: Checks that probe one geo-fenced venue on its own. Every exchange fences off
+#: some country (Binance answers a US address with HTTP 451, Bybit with 403; a
+#: Philippine line cannot reach OKX or Bybit at all), so there is no network on
+#: which all three pass. A network status on one of them is the expected
+#: reading and never fails ``--strict``; the aggregate check, which needs only
+#: one venue, is the one that has to pass.
+EXPECTED_PARTIAL: frozenset[tuple[str, str]] = frozenset(
+    ("crypto_oi", f"{venue.lower()}.get_venue(BTC)") for venue in CRYPTO_OI_VENUES
+)
 
 #: With ``--allow-blocked`` a run must still prove something: at least this
 #: share of the checks that ran has to pass.
@@ -172,6 +200,11 @@ class UpstreamUnavailable(Exception):
     def __init__(self, message: str, status: str) -> None:
         super().__init__(message)
         self.smoke_status = status
+
+
+def _signed(value: float | None, digits: int = 2) -> str:
+    """A change for a detail line: ``+0.21``, ``-7.18``, or ``n/a`` when there is none."""
+    return "n/a" if value is None else f"{value:+.{digits}f}"
 
 
 def need(condition: object, message: str) -> None:
@@ -1053,27 +1086,241 @@ def build_checks() -> list[Check]:
 
     add("fed_funds", "get_fed_rate_path", fed_path)
 
-    # ── Preset snapshot (cards layer end to end) ─────────────────
-    def snapshot_recession() -> str:
-        result = snapshot("recession")
-        if len(result.cards) < 4 or not result.derived_cards:
-            problem = (
-                f"only {len(result.cards)} cards + {len(result.derived_cards)} derived; "
-                f"errors {result.errors}"
-            )
-            # Starved by sources that did not answer: report that, not a parse fault.
-            causes = [network_status_of(message) for message in result.errors.values()]
-            if causes and all(causes):
-                raise UpstreamUnavailable(problem, min(causes, key=SEVERITY.index))
-            raise Hollow(problem)
-        stale = [card.id for card in result.stale_cards]
-        return (
-            f"{len(result.cards)} cards + {len(result.derived_cards)} derived in {result.elapsed_seconds:.1f}s; "
-            f"errors {sorted(result.errors) or 'none'}; stale {stale or 'none'}"
+    # ══ v2.0 real-world price sources ═════════════════════════════
+
+    # ── OpenRouter token prices ──────────────────────────────────
+    def openrouter_prices() -> CheckResult:
+        prices = OpenRouterProvider().get_token_prices()
+        need(len(prices.families) >= 5, f"only {len(prices.families)} labs priced: {prices.families}")
+        median = prices.median_blended
+        need(median is not None and 0.001 < median < 500, f"implausible median blended price {median}")
+        cheapest = prices.cheapest
+        return Fresh(
+            f"median blended ${median:.2f}/1M tok (in ${prices.median_input:.2f} / out ${prices.median_output:.2f}); "
+            f"floor ${cheapest.blended_usd_per_mtok:.3f} {cheapest.model_id}; "
+            f"n={len(prices.models)} from {len(prices.families)} labs",
+            prices.as_of,
+            1,
         )
 
-    add("snapshots", "snapshot(recession)", snapshot_recession)
+    add("openrouter", "get_token_prices", openrouter_prices)
 
+    # ── Multi-cloud GPU prices ───────────────────────────────────
+    gpu_cloud = GpuCloudProvider()
+
+    def gpu_cloud_index() -> str:
+        rows = gpu_cloud.list_gpus()
+        need(len(rows) >= 20, f"only {len(rows)} GPU models in the index")
+        h100 = next((row for row in rows if row.gpu_id == "h100-sxm-80gb"), None)
+        need(h100 is not None and h100.cheapest, "H100 SXM is missing from the index")
+        return f"{len(rows)} GPU models; H100 SXM from ${h100.cheapest:.2f} ({h100.providers_in_stock} clouds in stock)"
+
+    def gpu_cloud_quotes() -> CheckResult:
+        prices = gpu_cloud.get_quotes()
+        need(len(prices.quotes) >= 2, f"only {len(prices.quotes)} quotes; errors {prices.errors}")
+        for quote in prices.quotes:
+            need(quote.median and 0.2 < quote.median < 100, f"implausible {quote.model} median {quote.median}")
+            need(quote.low is not None and quote.low <= quote.median, f"{quote.model} min above median")
+        return Fresh(
+            "; ".join(f"{q.model} median ${q.median:.2f} min ${q.low:.2f} n={q.n}/{q.providers} clouds" for q in prices.quotes),
+            prices.as_of,
+            2,
+        )
+
+    add("gpu_cloud", "list_gpus", gpu_cloud_index)
+    add("gpu_cloud", "get_quotes", gpu_cloud_quotes)
+
+    # ── Perp open interest across venues ─────────────────────────
+    crypto_oi = CryptoOiProvider()
+
+    def crypto_venue(venue: str) -> Callable[[], str]:
+        def run() -> str:
+            row = crypto_oi.get_venue(venue, "BTC")
+            need(row.open_interest > 0 and row.open_interest_usd > 1e7, f"implausible open interest {row.open_interest_usd}")
+            funding = row.funding_annualized_pct
+            return (f"BTC OI {row.open_interest:,.0f} BTC = ${row.open_interest_usd / 1e9:.2f}B; "
+                    f"funding {'n/a' if funding is None else f'{funding:+.1f}% ann.'}")
+
+        return run
+
+    def crypto_oi_all() -> CheckResult:
+        aggregates = crypto_oi.get_many(("BTC", "ETH", "SOL"))
+        need(len(aggregates) == 3, f"expected BTC/ETH/SOL, got {sorted(aggregates)}")
+        btc = aggregates["BTC"]
+        need(btc.total_open_interest_usd > 1e8, f"implausible BTC open interest {btc.total_open_interest_usd}")
+        need(btc.weighted_funding_annualized_pct is not None, "no venue reported funding")
+        return Fresh(
+            "; ".join(f"{coin} ${a.total_open_interest_usd / 1e9:.2f}B {a.weighted_funding_annualized_pct:+.1f}%"
+                      for coin, a in aggregates.items()) + f" | {btc.coverage_note}",
+            btc.as_of,
+            1,
+        )
+
+    # Named per venue: each is its own host, so one that never answers must
+    # not stop the next from being probed.
+    for venue in CRYPTO_OI_VENUES:
+        add("crypto_oi", f"{venue.lower()}.get_venue(BTC)", crypto_venue(venue))
+    add("crypto_oi", "get_many", crypto_oi_all)
+
+    # ── DeFi lending rates ───────────────────────────────────────
+    def defi_rates() -> CheckResult:
+        rates = DefiYieldsProvider().get_stablecoin_lending_rates()
+        need(len(rates.pools) >= 3, f"only {len(rates.pools)} of 4 markets found: {[p.label for p in rates.pools]}")
+        weighted = rates.weighted_apy
+        need(weighted is not None and 0 <= weighted < 60, f"implausible weighted APY {weighted}")
+        return Fresh(
+            f"weighted {weighted:.2f}% (7d {_signed(rates.weighted_change_7d)}pp); "
+            + ", ".join(f"{pool.label} {pool.apy_base:.2f}%" for pool in rates.pools),
+            rates.as_of,
+            1,
+        )
+
+    add("defi_yields", "get_stablecoin_lending_rates", defi_rates)
+
+    # ── Bitcoin mining ───────────────────────────────────────────
+    btc_mining = BtcMiningProvider()
+
+    def mining_hashrate() -> CheckResult:
+        hashrate = btc_mining.get_hashrate()
+        need(len(hashrate.daily) >= 40, f"only {len(hashrate.daily)} daily points")
+        need(50 < hashrate.latest_ehs < 100_000, f"implausible hashrate {hashrate.latest_ehs} EH/s")
+        need(hashrate.delta_7d is not None and hashrate.delta_30d is not None, "7d/30d changes missing")
+        return Fresh(f"{hashrate.latest_ehs:,.0f} EH/s (7d avg); 7d {hashrate.pct_7d:+.1f}% 30d {hashrate.pct_30d:+.1f}%",
+                     hashrate.as_of, 3)
+
+    def mining_difficulty() -> CheckResult:
+        adjustment = btc_mining.get_difficulty_adjustment()
+        need(abs(adjustment.change_pct) < 60, f"implausible adjustment {adjustment.change_pct}")
+        need(adjustment.remaining_blocks is not None, "remaining blocks missing")
+        return Fresh(f"next {adjustment.change_pct:+.2f}% in {adjustment.remaining_blocks} blocks "
+                     f"(~{adjustment.estimated_retarget_date}); previous {_signed(adjustment.previous_change_pct)}%",
+                     adjustment.as_of, 1)
+
+    def mining_fees() -> CheckResult:
+        fees = btc_mining.get_fees()
+        need(0 < fees.fastest < 100_000, f"implausible fee {fees.fastest}")
+        return Fresh(f"fastest {fees.fastest:g} sat/vB; 1h {fees.hour} economy {fees.economy}", fees.as_of, 1)
+
+    add("btc_mining", "get_hashrate", mining_hashrate)
+    add("btc_mining", "get_difficulty_adjustment", mining_difficulty)
+    add("btc_mining", "get_fees", mining_fees)
+
+    # ── Shanghai gold ────────────────────────────────────────────
+    sge_gold = SgeGoldProvider()
+
+    def sge_quote() -> CheckResult:
+        quote = sge_gold.get_quote()
+        need(100 < quote.last < 10_000, f"implausible Au99.99 price {quote.last} CNY/g")
+        return Fresh(f"Au99.99 {quote.last:.2f} CNY/g ({quote.change_pct}%); last trade {quote.traded_at}", quote.as_of, 8)
+
+    def sge_premium() -> CheckResult:
+        premium = sge_gold.get_premium()
+        need(abs(premium.premium_pct) < 15, f"implausible premium {premium.premium_pct}%")
+        matched = "matched" if premium.is_time_matched else "NOT time-matched"
+        return Fresh(
+            f"premium {premium.premium_usd:+.2f} USD/oz ({premium.premium_pct:+.3f}%); SGE ${premium.sge_usd_per_oz:,.2f} "
+            f"vs GC=F ${premium.comex_usd_per_oz:,.2f} at {premium.usd_cny:.4f}; legs {premium.leg_gap_seconds / 60:.0f} min apart ({matched})",
+            premium.as_of,
+            8,
+        )
+
+    add("sge_gold", "get_quote", sge_quote)
+    add("sge_gold", "get_premium", sge_premium)
+
+    # ── China main-contract futures ──────────────────────────────
+    def china_main_contracts() -> CheckResult:
+        board = ChinaFuturesProvider().get_quotes(tuple(CHINA_MAIN_CONTRACTS))
+        # Before the day session opens the products with no night session are
+        # blank; the ones with a night session must still be there.
+        need(len(board.quotes) >= 3, f"only {len(board.quotes)} of {len(CHINA_MAIN_CONTRACTS)} contracts quoted; errors {board.errors}")
+        dropped = f"; dropped {sorted(board.errors)}" if board.errors else ""
+        return Fresh(
+            "; ".join(f"{q.code} {q.last:g} ({q.change_pct:+.2f}%)" for q in board.quotes if q.change_pct is not None) + dropped,
+            max(q.as_of for q in board.quotes),
+            10,
+        )
+
+    add("china_futures", "get_quotes", china_main_contracts)
+
+    # ── Real-asset proxies ───────────────────────────────────────
+    real_assets = RealAssetsProvider()
+
+    def real_asset_check(symbol: str) -> Callable[[], CheckResult]:
+        def run() -> CheckResult:
+            series = real_assets.get_series(symbol)
+            need(len(series.observations) >= 30, f"only {len(series.observations)} daily closes")
+            need(series.latest_value > 0, f"implausible value {series.latest_value}")
+            return Fresh(f"{series.latest_value:g} {series.unit}; 7d {_signed(series.delta_7d)} 30d {_signed(series.delta_30d)}",
+                         series.as_of, 6)
+
+        return run
+
+    for symbol in REAL_ASSET_SYMBOLS:
+        add("real_assets", f"get_series({symbol})", real_asset_check(symbol))
+
+    # ── Zillow rent and home values ──────────────────────────────
+    zillow = ZillowProvider()
+
+    def zillow_check(metric: str) -> Callable[[], CheckResult]:
+        def run() -> CheckResult:
+            series = zillow.get_series(metric)
+            need(len(series.observations) >= 24, f"only {len(series.observations)} months")
+            need(series.yoy_pct is not None and abs(series.yoy_pct) < 40, f"implausible YoY {series.yoy_pct}")
+            return Fresh(f"{metric.upper()} ${series.latest_value:,.0f}; MoM {series.mom_pct:+.2f}% YoY {series.yoy_pct:+.2f}% "
+                         f"({len(series.observations)} months)", series.as_of, 80)
+
+        return run
+
+    add("zillow", "get_rent_index", zillow_check("zori"))
+    add("zillow", "get_home_value_index", zillow_check("zhvi"))
+
+    # ── Crowd forecasts ──────────────────────────────────────────
+    crowd = ForecastCrowdProvider()
+
+    def crowd_manifold() -> str:
+        forecasts = crowd.search_manifold("US recession")
+        need(forecasts, "Manifold search for 'US recession' returned nothing")
+        priced = [f for f in forecasts if f.probability is not None]
+        need(priced, "no Manifold market carries a probability")
+        top = priced[0]
+        return f"{len(forecasts)} markets; {top.title[:34]!r} p={top.probability:.2f} ({top.forecasters} traders)"
+
+    def crowd_metaculus() -> str:
+        forecasts = crowd.search_metaculus("US recession")
+        need(forecasts, "Metaculus search for 'US recession' returned nothing")
+        need(any(f.forecasters for f in forecasts), "no question carries a forecaster count")
+        priced = sum(1 for f in forecasts if f.probability is not None)
+        # Anonymous clients get the questions without the community prediction.
+        return (f"{len(forecasts)} questions; {priced} with a published probability "
+                f"({'withheld from anonymous clients' if not priced else 'published'}); {forecasts[0].title[:34]!r}")
+
+    add("forecast_crowd", "search_manifold", crowd_manifold)
+    add("forecast_crowd", "search_metaculus", crowd_metaculus)
+
+    # ── Preset snapshots (cards layer end to end) ────────────────
+    def snapshot_check(topic: str) -> Callable[[], str]:
+        def run() -> str:
+            result = snapshot(topic)
+            if len(result.cards) < 4 or not result.derived_cards:
+                problem = (
+                    f"only {len(result.cards)} cards + {len(result.derived_cards)} derived; "
+                    f"errors {result.errors}"
+                )
+                # Starved by sources that did not answer: report that, not a parse fault.
+                causes = [network_status_of(message) for message in result.errors.values()]
+                if causes and all(causes):
+                    raise UpstreamUnavailable(problem, min(causes, key=SEVERITY.index))
+                raise Hollow(problem)
+            stale = [card.id for card in result.stale_cards]
+            return (
+                f"{len(result.cards)} cards + {len(result.derived_cards)} derived in {result.elapsed_seconds:.1f}s; "
+                f"errors {sorted(result.errors) or 'none'}; stale {stale or 'none'}"
+            )
+
+        return run
+
+    add("snapshots", "snapshot(recession)", snapshot_check("recession"))
+    add("snapshots", "snapshot(energy_shipping)", snapshot_check("energy_shipping"))
 
     return checks
 
@@ -1171,7 +1418,7 @@ def run_checks(
             outcomes[index] = outcome
             if not quiet:
                 print(
-                    f"  {outcome.status:<13} {check.provider:<13} {check.method:<34} "
+                    f"  {outcome.status:<13} {check.provider:<14} {check.method:<34} "
                     f"{outcome.seconds:5.1f}s  {outcome.detail}",
                     file=out,
                     flush=True,
@@ -1234,8 +1481,8 @@ class Verdict:
     ran: int  # checks that were not SKIPPED
     allow_blocked: bool
 
-    #: Checks blocked everywhere by design (``EXPECTED_BLOCKED``); they say
-    #: nothing about this network, so they stay out of the pass share.
+    #: Checks blocked by design (``EXPECTED_BLOCKED``, and a geo-fenced venue
+    #: of ``EXPECTED_PARTIAL``); they stay out of the pass share.
     expected_blocked: int = 0
 
     @property
@@ -1272,7 +1519,9 @@ def weigh(outcomes: list[Outcome], *, allow_blocked: bool = False) -> Verdict:
     for outcome in outcomes:
         if outcome.status in (PASS, SKIPPED):
             continue
-        expected = outcome.provider in EXPECTED_BLOCKED and outcome.status == GEO_BLOCKED
+        expected = (outcome.provider in EXPECTED_BLOCKED and outcome.status == GEO_BLOCKED) or (
+            (outcome.provider, outcome.method) in EXPECTED_PARTIAL and outcome.status in NETWORK_STATUSES
+        )
         expected_blocked += expected
         if expected or (allow_blocked and outcome.status in NETWORK_STATUSES):
             tolerated.append(outcome)
@@ -1315,7 +1564,10 @@ def render_ledger(outcomes: list[Outcome], verdict: Verdict, *, strict: bool = T
         headline = f"🔴 {len(verdict.failing)} check(s) need attention"
     elif verdict.starved:
         headline = f"🔴 only {verdict.passed} of {verdict.ran} checks passed: this network blocks too much to judge from"
-    elif any(outcome.provider not in EXPECTED_BLOCKED for outcome in verdict.tolerated):
+    elif any(
+        outcome.provider not in EXPECTED_BLOCKED and (outcome.provider, outcome.method) not in EXPECTED_PARTIAL
+        for outcome in verdict.tolerated
+    ):
         headline = "🟢 healthy, with sources blocked on this network"
     else:
         headline = "🟢 healthy"
@@ -1364,6 +1616,7 @@ def render_ledger(outcomes: list[Outcome], verdict: Verdict, *, strict: bool = T
         lines += [
             "",
             "These describe where the smoke ran, not the code: `cme_fedwatch` is blocked everywhere, "
+            "each crypto venue (`crypto_oi <venue>.get_venue(BTC)`) fences off some countries, "
             "and datacenter addresses are refused or left hanging by some sources that answer a home connection.",
         ]
     lines += ["", "### Providers", "", "| Provider | Status | Passed | Newest data |", "|---|---|---:|---|"]
@@ -1427,7 +1680,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser | None = None)
     rows = summarize(outcomes)
     for row in rows:
         dated = f"  data {row['latest_data']}" if row["latest_data"] else ""
-        print(f"  {row['status']:<13} {row['provider']:<13} {row['passed']}/{row['checks']} checks passed{dated}", file=out)
+        print(f"  {row['status']:<13} {row['provider']:<14} {row['passed']}/{row['checks']} checks passed{dated}", file=out)
 
     counts: dict[str, int] = {}
     for outcome in outcomes:

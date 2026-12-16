@@ -487,6 +487,40 @@ class BuildChecksTests(unittest.TestCase):
             with self.subTest(provider=name):
                 self.assertIn(name, self.providers)
 
+    def test_v2_real_world_price_sources_are_all_probed(self) -> None:
+        methods: dict[str, list[str]] = {}
+        for check in self.checks:
+            methods.setdefault(check.provider, []).append(check.method)
+        expected = {
+            "openrouter": ["get_token_prices"],
+            "gpu_cloud": ["list_gpus", "get_quotes"],
+            "crypto_oi": ["okx.get_venue(BTC)", "bybit.get_venue(BTC)", "binance.get_venue(BTC)", "get_many"],
+            "defi_yields": ["get_stablecoin_lending_rates"],
+            "btc_mining": ["get_hashrate", "get_difficulty_adjustment", "get_fees"],
+            "sge_gold": ["get_quote", "get_premium"],
+            "china_futures": ["get_quotes"],
+            "real_assets": [f"get_series({symbol})" for symbol in ("TTF=F", "BDRY", "SRUUF", "U-UN.TO", "^SKEW")],
+            "zillow": ["get_rent_index", "get_home_value_index"],
+            "forecast_crowd": ["search_manifold", "search_metaculus"],
+        }
+        for provider, names in expected.items():
+            with self.subTest(provider=provider):
+                self.assertEqual(methods.get(provider), names)
+        self.assertEqual(methods["snapshots"], ["snapshot(recession)", "snapshot(energy_shipping)"])
+        self.assertGreaterEqual(len(self.providers), 36)
+
+    def test_each_exchange_is_probed_alone_and_expected_to_be_fenced_somewhere(self) -> None:
+        """No network reaches OKX, Bybit and Binance at once, so each venue is its own tolerated check."""
+        self.assertEqual(
+            smoke.EXPECTED_PARTIAL,
+            {("crypto_oi", "okx.get_venue(BTC)"), ("crypto_oi", "bybit.get_venue(BTC)"),
+             ("crypto_oi", "binance.get_venue(BTC)")},
+        )
+        names = {(check.provider, check.method) for check in self.checks}
+        self.assertTrue(smoke.EXPECTED_PARTIAL <= names)
+        self.assertIn(("crypto_oi", "get_many"), names)
+        self.assertNotIn(("crypto_oi", "get_many"), smoke.EXPECTED_PARTIAL, "the aggregate must really pass")
+
     def test_original_sources_are_still_probed(self) -> None:
         for name in ("polymarket", "kalshi", "cftc", "cme_fedwatch", "coingecko", "deribit", "eastmoney", "edgar",
                      "fear_greed", "yahoo", "stooq", "yfinance", "treasury", "worldbank", "bis", "web"):
@@ -501,7 +535,7 @@ class BuildChecksTests(unittest.TestCase):
                 self.assertTrue(callable(check.run))
                 self.assertRegex(check.provider, r"^[a-z0-9_]+$")
                 self.assertTrue(check.method.strip())
-                self.assertLessEqual(len(check.provider), 13)  # fits the table column
+                self.assertLessEqual(len(check.provider), 14)  # fits the table column
 
     def test_check_names_are_unique(self) -> None:
         names = [(check.provider, check.method) for check in self.checks]
@@ -892,6 +926,30 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual((verdict.passed, verdict.ran), (1, 4))
         self.assertFalse(verdict.healthy)
         self.assertFalse(verdict.starved, "the pass-share floor only applies to a tolerant run")
+
+    def test_a_fenced_exchange_never_fails_strict_but_a_broken_one_does(self) -> None:
+        def venue(name: str, status: str) -> Outcome:
+            return Outcome("crypto_oi", f"{name}.get_venue(BTC)", status, "detail", 0.1, None)
+
+        aggregate = Outcome("crypto_oi", "get_many", PASS, "BTC $4.86B", 0.8, None)
+        # A US address: Binance 451, Bybit 403. A Philippine line: OKX and Bybit unreachable.
+        for outcomes in ([venue("okx", PASS), venue("bybit", GEO_BLOCKED), venue("binance", GEO_BLOCKED), aggregate],
+                         [venue("okx", UNREACHABLE), venue("bybit", UNREACHABLE), venue("binance", PASS), aggregate],
+                         [venue("okx", RATE_LIMITED), venue("bybit", PASS), venue("binance", PASS), aggregate]):
+            with self.subTest(statuses=[o.status for o in outcomes]):
+                verdict = smoke.weigh(outcomes)
+                self.assertTrue(verdict.healthy)
+                self.assertEqual(verdict.failing, [])
+                self.assertEqual(len(verdict.tolerated), sum(o.status != PASS for o in outcomes))
+                self.assertEqual(verdict.pass_share, 1.0, "fenced venues stay out of the pass share")
+                self.assertIn("🟢 healthy\n", smoke.render_ledger(outcomes, verdict) + "\n")
+        for broken in (SCHEMA_DRIFT, FAIL, STALE):
+            with self.subTest(status=broken):
+                verdict = smoke.weigh([venue("okx", broken), venue("binance", PASS), aggregate])
+                self.assertFalse(verdict.healthy, "a parse fault at a venue is a code problem, not geography")
+        down = Outcome("crypto_oi", "get_many", UNREACHABLE, "no venue answered", 0.8, None)
+        verdict = smoke.weigh([venue("okx", UNREACHABLE), venue("bybit", UNREACHABLE), venue("binance", GEO_BLOCKED), down])
+        self.assertEqual([o.method for o in verdict.failing], ["get_many"], "every venue fenced: the aggregate fails")
 
     def test_allow_blocked_tolerates_the_network_statuses_only(self) -> None:
         self.assertEqual(smoke.NETWORK_STATUSES, {GEO_BLOCKED, RATE_LIMITED, UNREACHABLE})

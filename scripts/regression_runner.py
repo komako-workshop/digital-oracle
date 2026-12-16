@@ -402,6 +402,36 @@ TESTS[15] = ("What are China's own markets pricing?", {
     "hang_seng": cards_of(sig.yahoo_signal("^HSI", "Hang Seng index", unit="pts")),
 })
 
+# ── v2.0: real-world prices ──────────────────────────────────────
+
+TESTS[16] = ("What do the prices of a GPU-hour and of a token say about the AI trade?", {
+    "gpu_spot": cards_of(sig.gpu_spot_signal()),
+    "gpu_cloud": cards_of(sig.gpu_cloud_signal()),
+    "token_prices": cards_of(sig.token_price_signal()),
+    "nvda": cards_of(sig.yahoo_signal("NVDA", "NVIDIA share price")),
+    "credit": cards_of(sig.fred_signal("BAMLH0A0HYM2")),
+})
+
+TESTS[17] = ("Are energy, freight and uranium pricing a supply shock?", {
+    "brent": cards_of(sig.yahoo_signal("BZ=F", "Brent crude futures (front month)")),
+    "ttf_gas": cards_of(sig.real_asset_signal("TTF=F")),
+    "dry_bulk": cards_of(sig.real_asset_signal("BDRY")),
+    "china_freight": cards_of(sig.china_futures_signal(("EC", "SC", "RB"))),
+    "uranium": cards_of(sig.real_asset_signal("SRUUF")),
+    "skew": cards_of(sig.real_asset_signal("^SKEW")),
+    "crude_positioning": cards_of(sig.cftc_cot_signal("CRUDE OIL")),
+})
+
+TESTS[18] = ("Is crypto leverage building, is China bidding for gold, and are rents re-accelerating?", {
+    "perp_oi": cards_of(sig.crypto_oi_signal()),
+    "defi_rates": cards_of(sig.defi_yield_signal()),
+    "mining": cards_of(sig.btc_mining_signal()),
+    "shanghai_gold": cards_of(sig.shanghai_gold_signal()),
+    "china_futures": cards_of(sig.china_futures_signal()),
+    "rents": cards_of(sig.zillow_signal()),
+    "crowd": cards_of(sig.crowd_forecast_signal("US recession", label="Recession")),
+})
+
 
 def main() -> int:
     if len(sys.argv) < 2:

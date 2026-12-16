@@ -16,8 +16,11 @@ from unittest import mock
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _entry in (str(ROOT), str(ROOT / "tests")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from _v2_stubs import v2_providers
 
 from digital_oracle import signals
 from digital_oracle.cards import FALLING, FLAT, MAX_SUMMARY_CHARS, RISING, UNKNOWN, SignalCard
@@ -699,6 +702,7 @@ def offline_sources(today: date | None = TODAY, **overrides) -> SignalSources:
         kalshi=FakeKalshi(),
         fear_greed=FakeFearGreed(),
         yahoo_client=FakeYahooClient(default=[100.0 + index for index in range(40)]),
+        **v2_providers(),
     )
     providers.update(overrides)
     return SignalSources(today=today, **providers)
@@ -752,7 +756,10 @@ class SignalSourcesTests(unittest.TestCase):
         self.assertEqual(
             set(signals._PROVIDER_FACTORIES),
             {"fred", "cboe", "nyfed", "fiscal", "hyperliquid", "defillama", "gpu", "china", "finra", "edgar",
-             "fed_funds", "cftc", "polymarket", "kalshi", "fear_greed"},
+             "fed_funds", "cftc", "polymarket", "kalshi", "fear_greed",
+             # v2.0: real-world prices
+             "openrouter", "gpu_cloud", "crypto_oi", "defi_yields", "btc_mining", "sge_gold", "china_futures",
+             "real_assets", "zillow", "forecast_crowd"},
         )
 
     def test_default_yahoo_client_is_the_stdlib_client(self) -> None:
@@ -2133,6 +2140,17 @@ ALL_SIGNALS = {
     "polymarket": lambda: signals.polymarket_signal("q"),
     "kalshi": lambda: signals.kalshi_signal("KXFED", label="Fed"),
     "fear_greed": lambda: signals.fear_greed_signal(),
+    # v2.0: real-world prices (detailed tests in tests/test_signals_v2.py)
+    "token_price": lambda: signals.token_price_signal(),
+    "gpu_cloud": lambda: signals.gpu_cloud_signal(),
+    "crypto_oi": lambda: signals.crypto_oi_signal(),
+    "defi_yield": lambda: signals.defi_yield_signal(),
+    "btc_mining": lambda: signals.btc_mining_signal(),
+    "shanghai_gold": lambda: signals.shanghai_gold_signal(),
+    "china_futures": lambda: signals.china_futures_signal(),
+    "real_asset": lambda: signals.real_asset_signal("TTF=F"),
+    "zillow": lambda: signals.zillow_signal(),
+    "crowd_forecast": lambda: signals.crowd_forecast_signal("US recession"),
 }
 
 
@@ -2175,7 +2193,8 @@ class CrossCuttingTests(unittest.TestCase):
 
     def test_a_month_later_everything_dated_is_stale(self) -> None:
         later = self.run_all(today=TODAY + timedelta(days=90))
-        live_quotes = {"funding", "perp"}  # stamped with the run date, so never stale by construction
+        # stamped with the run date, so never stale by construction
+        live_quotes = {"funding", "perp", "crypto_oi", "defi_yield"}
         for name, output in later.items():
             if name in live_quotes:
                 continue
