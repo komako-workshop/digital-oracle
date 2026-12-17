@@ -15,7 +15,9 @@ at the port where the physical trade happens:
 Quotes come from Eastmoney's keyless push API. Each product is read through
 its **main continuous** code (``113.rbm``, ``142.ecm``): Eastmoney rolls that
 alias to the most-traded delivery month, so nothing here names a dated
-contract that would expire.
+contract that would expire. When neither push host answers, the same quote is
+read from Eastmoney's futures quote service (``futsseapi``), which runs on
+separate hosts.
 
 A code is only as good as its last check, so the quote itself is the test: a
 product that comes back with no price, or with no volume on its latest
@@ -34,7 +36,7 @@ from typing import Any, Mapping, Sequence
 
 from digital_oracle.cache import TTLCache
 from digital_oracle.concurrent import gather
-from digital_oracle.http import JsonHttpClient, UrllibJsonClient
+from digital_oracle.http import HttpClientError, JsonHttpClient, UrllibJsonClient
 
 from ._coerce import _coerce_float
 from ._eastmoney_quote import BEIJING_OFFSET_SECONDS, fetch_quote_fields
@@ -47,6 +49,17 @@ _QUOTE_FIELDS = (
     "f43", "f44", "f45", "f46", "f47", "f48", "f57", "f58", "f60", "f86",
     "f130", "f131", "f132", "f133", "f170",
 )
+
+#: Eastmoney's futures quote service, keyed ``<market>_<code>``. Measured
+#: 2026-12-17: the push hosts answered HTTP 502 for six of the nine products
+#: while this one answered all nine, with the same numbers under other names.
+FUTSSE_QUOTE_URL = "https://futsseapi.eastmoney.com/static/{key}_qt"
+
+#: Push field → the field carrying the same value in a ``futsseapi`` quote.
+_FUTSSE_FIELDS = {
+    "f43": "p", "f44": "h", "f45": "l", "f46": "o", "f47": "vol", "f48": "cje", "f58": "name",
+    "f60": "qrspj", "f86": "utime", "f130": "zjsj", "f132": "zccl", "f133": "ccl",
+}
 
 
 @dataclass(frozen=True)
@@ -190,6 +203,26 @@ def parse_main_contract_quote(data: Mapping[str, Any], contract: MainContract) -
     )
 
 
+def fetch_main_contract_fields(http_client: JsonHttpClient, secid: str) -> Mapping[str, Any]:
+    """The push quote for ``secid``; from ``futsseapi`` when no push host answers.
+
+    Only a transport or HTTP failure falls through. A push host that answers
+    "no such instrument" has answered, and that stands. If the fallback fails
+    too, the push error is the one raised.
+    """
+    try:
+        return fetch_quote_fields(http_client, secid, _QUOTE_FIELDS)
+    except HttpClientError as push_error:
+        try:
+            payload = http_client.get_json(FUTSSE_QUOTE_URL.format(key=secid.replace(".", "_")))
+        except HttpClientError:
+            raise push_error from None
+        quote = payload.get("qt") if isinstance(payload, Mapping) else None
+        if not isinstance(quote, Mapping):
+            raise push_error from None
+        return {push: quote.get(futsse) for push, futsse in _FUTSSE_FIELDS.items()}
+
+
 class ChinaFuturesProvider(SignalProvider):
     provider_id = "china_futures"
     display_name = "China main-contract futures (Eastmoney: freight, lithium, hogs, steel)"
@@ -210,7 +243,7 @@ class ChinaFuturesProvider(SignalProvider):
         data = self.cache.get_or_call(
             ("china_futures", contract.secid),
             CHINA_FUTURES_TTL_SECONDS,
-            lambda: fetch_quote_fields(self.http_client, contract.secid, _QUOTE_FIELDS),
+            lambda: fetch_main_contract_fields(self.http_client, contract.secid),
         )
         return parse_main_contract_quote(data, contract)
 

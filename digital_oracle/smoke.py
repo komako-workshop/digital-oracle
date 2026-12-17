@@ -23,9 +23,10 @@ Each check is classified as one of:
                   clients — blocked by region or bot protection
     UNREACHABLE   no usable answer from the origin: timeout, connection reset,
                   DNS, or a gateway in front of it answering HTTP 502 / 503 /
-                  504 after the client's retries. From a datacenter address
-                  this is usually a silent block; from your own network it
-                  means the host is down
+                  504 after the client's retries — also when a provider
+                  reports that for every host or product it tried. From a
+                  datacenter address this is usually a silent block; from
+                  your own network it means the host is down
     FAIL          anything else (HTTP 404 / 500, unexpected exception)
     SKIPPED       optional dependency (yfinance) is not installed
 
@@ -133,7 +134,7 @@ from . import (
     snapshot,
 )
 from .http import HttpClientError
-from .providers.base import ProviderParseError
+from .providers.base import ProviderError, ProviderParseError
 from .providers.cftc import TFF_MARKETS
 from .providers.crypto_oi import VENUES as CRYPTO_OI_VENUES
 from .providers.fred import FRED_SERIES
@@ -338,7 +339,7 @@ def _never_answered(exc: BaseException) -> bool:
 _UNREACHABLE_WORDING = (
     "timeouterror", "timed out", "connectionerror", "connection reset", "connection refused",
     "connection aborted", "remote end closed", "urlerror", "gaierror", "name or service not known",
-    "temporary failure in name resolution", "checktimeout",
+    "temporary failure in name resolution", "checktimeout", "remotedisconnected", "connectionreseterror",
 )
 
 
@@ -361,6 +362,24 @@ def network_status_of(message: str) -> str | None:
     return None
 
 
+def _reported_network_status(exc: BaseException) -> str | None:
+    """The network status of a :class:`ProviderError` that kept its causes only as text.
+
+    A provider that tries several hosts or products collects what each one
+    said and raises one error listing them, ``"; "`` between entries
+    (``every Eastmoney host failed — <host>: HttpClientError: request failed
+    (HTTP 502 Bad Gateway): …``). The exceptions are gone by then, so the chain
+    has nothing to find. Every entry must describe the network: one that reads
+    like a real fault keeps the whole error a FAIL.
+    """
+    if not isinstance(exc, ProviderError):
+        return None
+    causes = [network_status_of(entry) for entry in str(exc).split("; ") if entry.strip()]
+    if causes and all(causes):
+        return min(causes, key=SEVERITY.index)
+    return None
+
+
 def classify(exc: BaseException) -> str:
     if isinstance(exc, ImportError):
         return SKIPPED
@@ -378,6 +397,8 @@ def classify(exc: BaseException) -> str:
         return UNREACHABLE
     if status is None and _never_answered(exc):
         return UNREACHABLE
+    if status is None:
+        return _reported_network_status(exc) or FAIL
     return FAIL
 
 

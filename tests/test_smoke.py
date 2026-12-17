@@ -312,6 +312,125 @@ class ClassifyTests(unittest.TestCase):
             with self.subTest(message=message):
                 self.assertEqual(smoke.network_status_of(message), expected)
 
+    def test_network_status_of_names_a_dropped_connection(self) -> None:
+        for message in (
+            "HttpClientError: request failed (RemoteDisconnected: Remote end closed connection without response): https://x",
+            "RemoteDisconnected: peer hung up",
+            "HttpClientError: request failed (ConnectionResetError: [Errno 104] Connection reset by peer): https://x",
+            "ConnectionResetError: [Errno 104]",
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(smoke.network_status_of(message), UNREACHABLE)
+
+    #: Verbatim from the nightly run of 2026-12-16 (GitHub-hosted runner), where
+    #: all three were reported FAIL: the provider had caught every host's or
+    #: product's failure and raised one ProviderError that only lists them.
+    NIGHTLY_2026_12_16 = (
+        "every Eastmoney host failed — https://push2his.eastmoney.com: HttpClientError: request failed "
+        "(RemoteDisconnected: Remote end closed connection without response): "
+        "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get; "
+        "https://push2delay.eastmoney.com: HttpClientError: request failed (HTTP 502 Bad Gateway): "
+        "https://push2delay.eastmoney.com/api/qt/stock/fflow/daykline/get",
+        "every Eastmoney host failed — https://push2.eastmoney.com: HttpClientError: request failed "
+        "(HTTP 502 Bad Gateway): https://push2.eastmoney.com/api/qt/clist/get?fid=f62&po=1&pz=5; "
+        "https://push2delay.eastmoney.com: HttpClientError: request failed (HTTP 502 Bad Gateway): "
+        "https://push2delay.eastmoney.com/api/qt/clist/get?fid=f62&po=1&pz=5",
+        "no China futures quote available (I: HttpClientError: request failed (HTTP 502 Bad Gateway): "
+        "https://push2delay.eastmoney.com/api/qt/stock/get?secid=114.im&fltt=2&invt=2&fields=f43%2Cf44; "
+        "EC: HttpClientError: request failed (HTTP 502 Bad Gateway): "
+        "https://push2delay.eastmoney.com/api/qt/stock/get?secid=142.ecm&fltt=2&invt=2&fields=f43%2Cf44)",
+    )
+
+    def test_provider_error_listing_only_network_failures_is_unreachable(self) -> None:
+        """A ProviderError with no cause attached: the 502 / dropped connection survives as text."""
+        for message in self.NIGHTLY_2026_12_16:
+            with self.subTest(message=message[:60]):
+                error = ProviderError(message)
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(smoke._http_status(error))
+                self.assertEqual(classify(error), UNREACHABLE)
+        for wording in (
+            "HTTP 502 Bad Gateway", "HTTP 503 Service Unavailable", "HTTP 504 Gateway Timeout",
+            "RemoteDisconnected: Remote end closed connection without response",
+            "ConnectionResetError: [Errno 104] Connection reset by peer",
+            "TimeoutError: The read operation timed out",
+        ):
+            with self.subTest(wording=wording):
+                error = ProviderError(f"every host failed — a: HttpClientError: request failed ({wording}): https://a/x")
+                self.assertEqual(classify(error), UNREACHABLE)
+
+    def test_provider_error_wrapping_a_network_failure_as_its_cause_is_unreachable(self) -> None:
+        for inner in (
+            HttpClientError("request failed (HTTP 502 Bad Gateway): https://x", status=502, url="u"),
+            HttpClientError("request failed (RemoteDisconnected: Remote end closed connection without response): https://x", url="u"),
+            ConnectionResetError(104, "Connection reset by peer"),
+        ):
+            with self.subTest(inner=str(inner)[:50]):
+                try:
+                    raise ProviderError("upstream did not answer") from inner
+                except ProviderError as outer:
+                    self.assertEqual(classify(outer), UNREACHABLE)
+
+    def test_provider_error_listing_a_real_fault_still_fails(self) -> None:
+        network = "a: HttpClientError: request failed (HTTP 502 Bad Gateway): https://a/x"
+        for other in (
+            "b: ProviderError: Eastmoney returned no data — the code may be delisted",
+            "b: responded 200 but carried no rows",
+            "b: HttpClientError: request failed (HTTP 500 Internal Server Error): https://b/x",
+            "b: HttpClientError: request failed (HTTP 404 Not Found): https://b/x",
+            "b: KeyError: 'klines'",
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(classify(ProviderError(f"every host failed — {network}; {other}")), FAIL)
+        # Only a provider's own report is read this way, never an arbitrary exception's text.
+        self.assertEqual(classify(RuntimeError(f"every host failed — {network}")), FAIL)
+        self.assertEqual(classify(ValueError("HTTP 502 is not a price")), FAIL)
+
+    def test_provider_error_listing_blocks_and_throttles_takes_the_worst(self) -> None:
+        blocked = "a: HttpClientError: request failed (HTTP 403 Forbidden): https://a/x"
+        gateway = "b: HttpClientError: request failed (HTTP 502 Bad Gateway): https://b/x"
+        self.assertEqual(classify(ProviderError(f"every venue failed — {blocked}; {gateway}")), GEO_BLOCKED)
+        self.assertEqual(classify(ProviderError(f"every venue failed — {blocked}")), GEO_BLOCKED)
+
+    def test_eastmoney_with_its_preferred_host_unreachable_is_unreachable(self) -> None:
+        """The delay host answers "no data" for paths it does not carry; that must not read as a fault."""
+        from digital_oracle.providers.eastmoney import EastmoneyFundFlowQuery, EastmoneyProvider
+
+        class Client:
+            def __init__(self, dead: str) -> None:
+                self.dead = dead
+
+            def get_json(self, url: str, *, params: object = None) -> object:
+                if self.dead in url:
+                    raise HttpClientError(
+                        f"request failed (RemoteDisconnected: Remote end closed connection without response): {url}",
+                        url=url,
+                    )
+                return {"rc": 100, "data": None}
+
+        query = EastmoneyFundFlowQuery(symbol="600519", limit=5)
+        with self.assertRaises(ProviderError) as caught:
+            EastmoneyProvider(Client("push2his.eastmoney.com")).get_fund_flow(query)
+        self.assertIsInstance(caught.exception.__cause__, HttpClientError)
+        self.assertEqual(classify(caught.exception), UNREACHABLE)
+        # The other way round the preferred host did answer, with nothing: not the network's doing.
+        with self.assertRaises(ProviderError) as caught:
+            EastmoneyProvider(Client("push2delay.eastmoney.com")).get_fund_flow(query)
+        self.assertIn("returned no data", str(caught.exception.__cause__))
+        self.assertEqual(classify(caught.exception), FAIL)
+
+    def test_china_futures_with_every_host_down_is_unreachable(self) -> None:
+        from digital_oracle.providers.china_futures import ChinaFuturesProvider
+
+        class Client:
+            def get_json(self, url: str, *, params: object = None) -> object:
+                raise HttpClientError(f"request failed (HTTP 502 Bad Gateway): {url}", status=502, url=url)
+
+        with self.assertRaises(ProviderError) as caught:
+            ChinaFuturesProvider(Client()).get_quotes()
+        self.assertIsNone(smoke._http_status(caught.exception))
+        self.assertEqual(classify(caught.exception), UNREACHABLE)
+
     def test_status_is_found_through_the_exception_chain(self) -> None:
         try:
             try:

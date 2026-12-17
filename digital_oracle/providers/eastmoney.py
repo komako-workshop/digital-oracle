@@ -293,6 +293,7 @@ class EastmoneyProvider(SignalProvider):
         chart instead of a failure worth reporting.
         """
         failures = []
+        preferred_error: Exception | None = None
         for host in self._ordered_hosts(hosts):
             try:
                 data = _payload(self._cached_json(ttl, host + path, params))
@@ -301,6 +302,8 @@ class EastmoneyProvider(SignalProvider):
             except Exception as exc:  # noqa: BLE001 — try the next host, report all
                 self._mark_host_down(host)
                 failures.append(f"{host}: {type(exc).__name__}: {exc}")
+                if host == hosts[0]:
+                    preferred_error = exc
                 continue
             if require is not None and not require(data):
                 self._mark_host_down(host)
@@ -308,7 +311,10 @@ class EastmoneyProvider(SignalProvider):
                 continue
             self._mark_host_up(host)
             return data
-        raise ProviderError("every Eastmoney host failed — " + "; ".join(failures))
+        # Chained to what stopped the preferred host: the delay host does not
+        # carry every path, so its "no data" must not hide that the host which
+        # does was unreachable (HTTP 502, a dropped connection).
+        raise ProviderError("every Eastmoney host failed — " + "; ".join(failures)) from preferred_error
 
     def _ordered_hosts(self, hosts: Sequence[str]) -> list[str]:
         """Healthy hosts first. A throttled host answers fast and keeps the

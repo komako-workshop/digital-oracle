@@ -18,12 +18,22 @@ from digital_oracle.providers.china_futures import (
     BLANK_QUOTE_NOTE,
     CHINA_MAIN_CONTRACTS,
     DEFAULT_CONTRACTS,
+    FUTSSE_QUOTE_URL,
     ChinaFuturesProvider,
     parse_main_contract_quote,
     resolve_contract,
 )
 
 PUSH2, PUSH2DELAY = (f"{host}{QUOTE_PATH}" for host in QUOTE_HOSTS)
+FUTSSE = FUTSSE_QUOTE_URL.format(key="*").partition("*")[0] + "*"
+
+#: ``futsseapi`` for 114.im, trimmed. Live on 2026-12-17 the push API gave the
+#: same instant as f43=627.0 f47=276852 f60=624.0 f86=1797489365 f130=627.5
+#: f132=609082 f133=603982.
+FUTSSE_IRON_ORE = {"qt": {
+    "p": 627.0, "h": 630.5, "l": 620.0, "o": 622.5, "vol": 276852, "cje": 17309077248, "name": "铁矿石主连",
+    "qrspj": 624.0, "utime": 1797489365, "zjsj": 627.5, "ccl": 603982, "zccl": 609082, "rz": -5100, "zdf": -0.08,
+}}
 
 # 2026-12-15 06:59:57 UTC = 14:59:57 Beijing, the day-session close.
 TRADE_EPOCH = 1797317997
@@ -160,8 +170,34 @@ class ChinaFuturesProviderTests(unittest.TestCase):
         self.assertEqual([quote.code for quote in board.quotes], ["RB", "LH"])
         self.assertEqual(board.errors, {})
 
+    def test_futures_quote_service_answers_when_both_push_hosts_are_down(self) -> None:
+        client = RoutedClient({PUSH2: http_error(None), PUSH2DELAY: http_error(502), FUTSSE: FUTSSE_IRON_ORE})
+        quote = ChinaFuturesProvider(client).get_quote("I")
+        self.assertEqual(client.urls()[-1], FUTSSE_QUOTE_URL.format(key="114_im"))
+        self.assertEqual((quote.last, quote.prev_settle, quote.prev_close), (627.0, 627.5, 624.0))
+        self.assertEqual((quote.open, quote.high, quote.low), (622.5, 630.5, 620.0))
+        self.assertEqual((quote.volume, quote.turnover_cny), (276852, 17309077248))
+        # The same two numbers the push API serves as f132 / f133.
+        self.assertEqual((quote.open_interest, quote.prev_open_interest), (609082, 603982))
+        self.assertEqual((quote.local_name, quote.as_of), ("铁矿石主连", "2026-12-17"))
+        self.assertAlmostEqual(quote.change_pct, -0.08, places=2)
+
+    def test_futures_quote_service_is_not_asked_when_a_push_host_answered(self) -> None:
+        client = RoutedClient({PUSH2: http_error(None), PUSH2DELAY: by_secid({"113.rbm": row(2961)})})
+        self.assertEqual(ChinaFuturesProvider(client).get_quote("RB").last, 2961)
+        with self.assertRaisesRegex(ProviderError, "no instrument 142.scm"):
+            ChinaFuturesProvider(client).get_quote("SC")  # answered: no such instrument
+        self.assertFalse([url for url in client.urls() if "futsseapi" in url])
+
+    def test_push_error_is_raised_when_the_futures_quote_service_fails_too(self) -> None:
+        for fallback in (http_error(None), {"qt": None}, []):
+            client = RoutedClient({PUSH2: http_error(None), PUSH2DELAY: http_error(502), FUTSSE: fallback})
+            with self.subTest(fallback=fallback), self.assertRaises(HttpClientError) as caught:
+                ChinaFuturesProvider(client).get_quote("RB")
+            self.assertEqual(caught.exception.status, 502)
+
     def test_nothing_quotable_raises(self) -> None:
-        client = RoutedClient({PUSH2: http_error(None), PUSH2DELAY: http_error(None)})
+        client = RoutedClient({PUSH2: http_error(None), PUSH2DELAY: http_error(None), FUTSSE: http_error(None)})
         with self.assertRaisesRegex(ProviderError, "no China futures quote available"):
             ChinaFuturesProvider(client).get_quotes()
         with self.assertRaises(HttpClientError):
