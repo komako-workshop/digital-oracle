@@ -616,6 +616,47 @@ class ProviderToolTests(unittest.TestCase):
         self.assertEqual(second["cache_age_seconds"], 0)
         self.assertEqual(second["cards"], first["cards"])
 
+    def _burst(self, runner: Any, count: int = 6) -> tuple[Any, list[tuple[Any, bool]]]:
+        server = build(ServerConfig(cache_ttl=60), snapshot_fn=runner)
+        answers: list[tuple[Any, bool]] = []
+        threads = [
+            threading.Thread(target=lambda: answers.append(call(server, "oracle_snapshot", {"topic": "gold"})))
+            for _ in range(count)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        return server, answers
+
+    def test_identical_calls_in_flight_share_one_fetch(self) -> None:
+        runs: list[str] = []
+
+        def runner(topic: str, **_: Any) -> SnapshotResult:
+            runs.append(topic)
+            time.sleep(0.3)
+            return gold_snapshot()
+
+        server, answers = self._burst(runner)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual([is_error for _, is_error in answers], [False] * 6)
+        self.assertEqual({len(payload["cards"]) for payload, _ in answers}, {3})
+        self.assertEqual(server.tools._inflight, {})
+
+    def test_a_shared_failure_reaches_every_waiter_and_is_retried_next_time(self) -> None:
+        runs: list[str] = []
+
+        def runner(topic: str, **_: Any) -> SnapshotResult:
+            runs.append(topic)
+            time.sleep(0.3)
+            raise RuntimeError("upstream exploded")
+
+        server, answers = self._burst(runner)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual([is_error for _, is_error in answers], [True] * 6)
+        call(server, "oracle_snapshot", {"topic": "gold"})
+        self.assertEqual(len(runs), 2)
+
     def test_failures_are_never_cached(self) -> None:
         runs: list[int] = []
 
@@ -1123,7 +1164,9 @@ class HttpTransportTests(HttpServerCase):
         self.assertEqual(body["tools"], LIVE_TOOLS)
         self.assertEqual(body["providers"], 34)
         self.assertEqual(body["protocol_versions"], list(SUPPORTED_PROTOCOL_VERSIONS))
-        self.assertEqual(body["history"], {"configured": False, "available": False})
+        self.assertEqual(body["history"], {"configured": False, "available": False, "age_seconds": None})
+        self.assertEqual(body["calls_in_flight"], 0)
+        self.assertIn("memory_mb", body)
         self.assertIsNone(body["rate_limit_per_hour"])
         self.assertEqual(headers["cache-control"], "no-store")
 
@@ -1549,7 +1592,9 @@ class HttpHistoryTests(HttpServerCase):
         return ServerConfig(cache_ttl=0, history_db=path)
 
     def test_history_is_exposed_and_queryable_over_http(self) -> None:
-        self.assertEqual(self.http("GET", "/health")[2]["history"], {"configured": True, "available": True})
+        history = self.http("GET", "/health")[2]["history"]
+        self.assertEqual((history["configured"], history["available"]), (True, True))
+        self.assertLess(history["age_seconds"], 3600)
         tools = self.rpc("tools/list")[2]["result"]["tools"]
         self.assertEqual([tool["name"] for tool in tools][-1], "oracle_history")
         _, _, body = self.rpc("tools/call", {"name": "oracle_history", "arguments": {

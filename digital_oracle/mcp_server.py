@@ -440,6 +440,8 @@ class OracleTools:
         self.search_fn: Callable[..., Any] | None = None
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._cache_lock = threading.Lock()
+        #: Builds under way, by cache key: identical calls wait for the first one's answer.
+        self._inflight: dict[str, concurrent.futures.Future[dict[str, Any]]] = {}
         self._stragglers = 0
         self._straggler_lock = threading.Lock()
 
@@ -689,7 +691,28 @@ class OracleTools:
             entry = self._cache.get(token)
             if entry is not None and entry[0] > now:
                 return dict(entry[1], cache_age_seconds=int(now - (entry[0] - ttl)))
-        payload = build()
+            pending = self._inflight.get(token)
+            if pending is None:
+                mine: concurrent.futures.Future[dict[str, Any]] = concurrent.futures.Future()
+                self._inflight[token] = mine
+        if pending is not None:
+            # The first caller's build is bounded by the tool timeout, so this wait ends.
+            return dict(pending.result(), cache_age_seconds=0)
+        try:
+            payload = build()
+            self._remember(token, ttl, payload, keep)
+        except BaseException as exc:
+            mine.set_exception(exc)
+            raise
+        else:
+            mine.set_result(payload)
+        finally:
+            with self._cache_lock:
+                self._inflight.pop(token, None)
+        return payload
+
+    def _remember(self, token: str, ttl: float, payload: dict[str, Any],
+                  keep: Callable[[dict[str, Any]], bool]) -> None:
         if keep(payload):
             with self._cache_lock:
                 if len(self._cache) >= 256:
@@ -697,7 +720,6 @@ class OracleTools:
                     for stale in expired or [min(self._cache, key=lambda k: self._cache[k][0])]:
                         del self._cache[stale]
                 self._cache[token] = (time.monotonic() + ttl, payload)
-        return payload
 
     # ── the tools themselves ─────────────────────────────────────
 
@@ -1151,9 +1173,12 @@ class OracleMcpServer:
             "protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
             "tools": [tool["name"] for tool in self.tools.definitions()],
             "providers": len(catalog.PROVIDERS),
-            "history": {"configured": self.tools.history is not None, "available": self.tools.history_enabled},
+            "history": {"configured": self.tools.history is not None, "available": self.tools.history_enabled,
+                        "age_seconds": self.tools.history.age_seconds() if self.tools.history else None},
             "rate_limit_per_hour": self.config.rate_limit_per_hour or None,
             "uptime_seconds": int(time.monotonic() - self.started),
+            "calls_in_flight": self._running + self.tools.stragglers,
+            "memory_mb": _resident_mb(),
         }
 
 
@@ -1252,6 +1277,18 @@ def origin_allowed(origin: str | None, allow_origins: Sequence[str]) -> bool:
     return not allow_origins and _origin_host(cleaned) in _LOOPBACK_HOSTS
 
 
+def _resident_mb() -> int | None:
+    """Resident memory of this process, where /proc exists (Linux)."""
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 class _McpHttpServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1265,6 +1302,11 @@ class _McpHttpServer(ThreadingHTTPServer):
         #: Every POST: a wide ceiling so a handshake loop cannot run free either.
         self.request_limiter = RateLimiter(max(limit * 20, 600) if limit > 0 else 0)
         super().__init__(address, _McpRequestHandler)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # A caller that hung up before its answer is routine, not a traceback.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
 
 
 class _McpRequestHandler(BaseHTTPRequestHandler):

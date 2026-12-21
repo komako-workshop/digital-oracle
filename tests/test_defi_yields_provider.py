@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ for entry in (str(ROOT), str(ROOT / "tests")):
         sys.path.insert(0, entry)
 
 from _fake_http import RoutedClient, http_error
-from digital_oracle.http import HttpClientError
+from digital_oracle.http import HttpClientError, UrllibJsonClient
 from digital_oracle.providers.base import ProviderError, ProviderParseError
 
 from digital_oracle.providers.defi_yields import (
@@ -108,6 +109,26 @@ class DefiYieldsProviderTests(unittest.TestCase):
         provider.get_stablecoin_lending_rates(symbols=("USDC",))
         self.assertEqual(len(client.calls), 1)
         self.assertEqual(provider.describe().provider_id, "defi_yields")
+
+    def test_pruning_while_parsing_changes_nothing_but_memory(self) -> None:
+        class Client(UrllibJsonClient):
+            calls = 0
+
+            def _fetch(self, url: str, **_: Any) -> tuple[bytes, str | None]:
+                Client.calls += 1
+                return json.dumps(PAYLOAD).encode(), "utf-8"
+
+        pruned = DefiYieldsProvider(Client())
+        whole = DefiYieldsProvider(RoutedClient({YIELD_POOLS_URL: PAYLOAD}))
+        for options in ({}, {"symbols": ("USDC",)}, {"chain": "Arbitrum"}):
+            with self.subTest(options=options):
+                self.assertEqual(pruned.get_stablecoin_lending_rates(**options).pools,
+                                 whole.get_stablecoin_lending_rates(**options).pools)
+        self.assertEqual(Client.calls, 1)
+        rows = [row for row in pruned._pools_payload((), ())["data"] if isinstance(row, dict)]
+        self.assertFalse([row for row in rows if row["symbol"] == "DAI" or row["project"] == "morpho-blue"])
+        # Something outside the defaults is still found.
+        self.assertEqual(pruned.get_stablecoin_lending_rates(projects=("morpho-blue",)).pools[0].apy_base, 5.5)
 
 
 if __name__ == "__main__":

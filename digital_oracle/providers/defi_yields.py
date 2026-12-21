@@ -169,6 +169,32 @@ class DefiYieldsProvider(SignalProvider):
         self.http_client: JsonHttpClient = http_client or UrllibJsonClient(timeout_seconds=45.0)
         self.cache = cache if cache is not None else TTLCache()
 
+    def _pools_payload(self, projects: Sequence[str], symbols: Sequence[str]) -> Any:
+        """The pools file cut down to the coins and projects this provider reads.
+
+        The whole file parses into ~100 MB of objects, which several concurrent
+        calls cannot afford. The defaults are always kept, so asking for a
+        subset or another chain reuses the same download.
+        """
+        kept_projects = frozenset(p.strip().lower() for p in (*DEFAULT_PROJECTS, *projects))
+        kept_symbols = frozenset(s.strip().upper() for s in (*DEFAULT_SYMBOLS, *symbols))
+
+        def prune(raw: dict[str, Any]) -> Any:
+            # The envelope and nested objects have no "project": they pass through.
+            if "project" in raw and (raw["project"] not in kept_projects or raw.get("symbol") not in kept_symbols):
+                return None
+            return raw
+
+        def fetch() -> Any:
+            fetch_pruned = getattr(self.http_client, "get_json_pruned", None)
+            if fetch_pruned is None:
+                return self.http_client.get_json(YIELD_POOLS_URL)
+            return fetch_pruned(YIELD_POOLS_URL, object_hook=prune)
+
+        return self.cache.get_or_call(
+            ("defi_yields", "pools", kept_projects, kept_symbols), DEFI_YIELDS_TTL_SECONDS, fetch
+        )
+
     def get_stablecoin_lending_rates(
         self,
         *,
@@ -181,11 +207,7 @@ class DefiYieldsProvider(SignalProvider):
         Raises :class:`ProviderError` when none of the requested markets is in
         the payload, so a renamed project never reads as "rates are zero".
         """
-        payload = self.cache.get_or_call(
-            ("defi_yields", "pools"),
-            DEFI_YIELDS_TTL_SECONDS,
-            lambda: self.http_client.get_json(YIELD_POOLS_URL),
-        )
+        payload = self._pools_payload(projects, symbols)
         pools = select_lending_pools(payload, projects=projects, symbols=symbols, chain=chain)
         if not pools:
             raise ProviderError(

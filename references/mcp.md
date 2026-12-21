@@ -235,7 +235,12 @@ After=network-online.target
 
 [Service]
 ExecStart=/usr/local/bin/digital-oracle mcp --transport http --host 127.0.0.1 --port 8010 --allow-origin * --client-ip-header X-Real-IP --rate-limit-per-hour 60 --usage-log /var/log/oracle-mcp-usage.jsonl --history-db /var/lib/oracle-history/prices.sqlite
-Restart=on-failure
+Restart=always
+# Snapshots run many short threads; without this glibc keeps the memory each one touched.
+Environment=MALLOC_ARENA_MAX=2
+# Leave MemoryHigh unset: past it the kernel throttles the process to a crawl instead of
+# letting it hit MemoryMax, die and restart in seconds.
+MemoryMax=1G
 
 [Install]
 WantedBy=multi-user.target
