@@ -186,6 +186,19 @@ class HistoryStore:
 
     # ── the four questions ───────────────────────────────────────
 
+    def age_seconds(self) -> int | None:
+        """How long ago the store was last written to; ``None`` if that cannot be read."""
+        newest = None
+        for path in (self.path, self.path.with_name(self.path.name + "-wal")):
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            # A reader can create an empty WAL file: only one with content is a write.
+            if info.st_size and (newest is None or info.st_mtime > newest):
+                newest = info.st_mtime
+        return None if newest is None else max(0, int(time.time() - newest))
+
     def status(self) -> dict[str, Any]:
         """Tables, columns, row counts and the time span each table covers."""
         connection = self._connect()

@@ -11,7 +11,7 @@ import http.client
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
@@ -128,6 +128,23 @@ class UrllibJsonClient:
         body, _charset = self._fetch(request_url)
         try:
             return json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise HttpClientError(f"invalid json payload: {request_url}", url=request_url) from exc
+
+    def get_json_pruned(
+        self, url: str, *, object_hook: Callable[[dict[str, Any]], Any],
+        params: Mapping[str, object] | None = None,
+    ) -> Any:
+        """:meth:`get_json` for a huge file of which only a few objects matter.
+
+        ``object_hook`` sees each object as soon as it is parsed; returning
+        ``None`` for the unwanted ones frees them on the spot, instead of
+        building the whole tree (many times the size of the text) first.
+        """
+        request_url = _build_url(url, params)
+        body, _charset = self._fetch(request_url)
+        try:
+            return json.loads(body, object_hook=object_hook)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise HttpClientError(f"invalid json payload: {request_url}", url=request_url) from exc
 
