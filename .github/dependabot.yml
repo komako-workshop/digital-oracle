@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # The package itself has no required dependencies, so only the workflow
+  # actions (pinned to commit SHAs) need updates. One grouped PR a month.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      actions:
+        patterns: ["*"]

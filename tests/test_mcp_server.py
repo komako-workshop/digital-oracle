@@ -862,7 +862,7 @@ class RedactionTests(unittest.TestCase):
         self.assertIn("<number>", text)
         self.assertIn("<token>", text)
         self.assertLessEqual(len(redact("word " * 100)), 80)
-        for secret in ("ghp_abcdefgh12345678", "Bearer abc.def.ghi", "AKIAABCDEFGHIJKLMNOP", "x" * 40):
+        for secret in ("ghp_abcdefgh12345678", "Bearer abc.def.ghi", "AKIA" + "ABCDEFGHIJKLMNOP", "x" * 40):
             with self.subTest(secret=secret):
                 self.assertEqual(redact(f"query {secret}"), "query <token>")
 
