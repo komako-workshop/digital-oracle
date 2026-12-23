@@ -35,7 +35,10 @@ FRED_TTL_SECONDS = 900.0
 
 #: How many days without a new observation each cadence tolerates before the
 #: series is called stale (weekends, holidays and publication lag included).
-MAX_AGE_DAYS = {"daily": 6, "weekly": 13, "monthly": 50, "quarterly": 125}
+#: Monthly series are dated by the first day of the month they describe and are
+#: published in the following month, so the newest one is normally up to ~70
+#: days old (November, dated 11-01, stands until early January).
+MAX_AGE_DAYS = {"daily": 6, "weekly": 13, "monthly": 75, "quarterly": 125}
 
 
 class FredHttpClient(TextHttpClient, Protocol):

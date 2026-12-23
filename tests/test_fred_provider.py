@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from digital_oracle.cache import TTLCache
+from digital_oracle.cards import is_stale
 from digital_oracle.http import HttpClientError
 from digital_oracle.providers import fred as fred_module
 from digital_oracle.providers.base import ProviderParseError
@@ -195,7 +196,10 @@ class FredSeriesTests(unittest.TestCase):
     def test_monthly_series(self) -> None:
         series = self.series("SAHMREALTIME", SAHM_CSV)
 
-        self.assertEqual(series.max_age_days, 50)
+        # The November reading (dated 11-01) is current until the early-January
+        # release, but a missed release must still surface.
+        self.assertFalse(is_stale("2026-11-01", series.max_age_days, today=date(2027, 1, 8)))
+        self.assertTrue(is_stale("2026-11-01", series.max_age_days, today=date(2027, 1, 20)))
         self.assertIsNone(series.delta_7d)
         self.assertEqual(series.delta_30d, -0.03)
         self.assertEqual(series.delta_90d, 0.0)

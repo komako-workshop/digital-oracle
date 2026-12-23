@@ -856,7 +856,7 @@ class FredSignalTests(unittest.TestCase):
         sahm = only_card(signals.fred_signal("SAHMREALTIME")(sources))
         dgs2 = only_card(signals.fred_signal("DGS2")(sources))
         self.assertFalse(sahm.stale)
-        self.assertEqual(sahm.max_age_days, 50)
+        self.assertEqual(sahm.max_age_days, 75)
         self.assertTrue(dgs2.stale)
         self.assertTrue(dgs2.summary_line.startswith("[STALE]"))
 
