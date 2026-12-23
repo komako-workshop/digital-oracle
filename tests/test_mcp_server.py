@@ -158,7 +158,9 @@ def make_history_db(path: str, *, days: int = 40) -> None:
                                       title TEXT, yes_bid REAL, yes_ask REAL, probability REAL, volume REAL);
         """
     )
-    now = datetime.now(timezone.utc)
+    # A minute ahead, so "the last 10 days" never loses its edge point when the
+    # clock ticks over between seeding and querying.
+    now = datetime.now(timezone.utc) + timedelta(minutes=1)
     for index in range(days):
         stamp = (now - timedelta(days=days - 1 - index)).strftime("%Y-%m-%dT%H:%M:%SZ")
         run = index + 1
