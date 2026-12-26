@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from digital_oracle.http import HttpClientError, UrllibJsonClient
 from digital_oracle.providers.base import ProviderError, ProviderParseError
 
 from digital_oracle.providers.defi_yields import (
+    AAVE_RESERVE_URL,
     YIELD_POOLS_URL,
     DefiYieldsProvider,
     select_lending_pools,
@@ -129,6 +131,52 @@ class DefiYieldsProviderTests(unittest.TestCase):
         self.assertFalse([row for row in rows if row["symbol"] == "DAI" or row["project"] == "morpho-blue"])
         # Something outside the defaults is still found.
         self.assertEqual(pruned.get_stablecoin_lending_rates(projects=("morpho-blue",)).pools[0].apy_base, 5.5)
+
+
+class AaveReserveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.row = {
+            "chainId": 8453, "pool": "0xa238dd80c259a72e81d7e4664a9801593f98d1c5",
+            "asset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "decimals": 6,
+            "block": "0x20", "blockTimestampMs": 1700000000000, "apy": 3.25,
+            "liquidity": "0", "totalSupply": "1234567890123456789",
+            "active": True, "paused": True, "frozen": False,
+        }
+        self.payload = {"resource": "aave.reserve", "state": "available",
+                        "freshness": "observed", "data": self.row}
+        self.client = RoutedClient({AAVE_RESERVE_URL: self.payload, YIELD_POOLS_URL: PAYLOAD})
+        self.provider = DefiYieldsProvider(self.client)
+
+    def test_exact_units_zero_liquidity_and_network_cache(self) -> None:
+        reserve = self.provider.get_aave_usdc_reserve(network="base")
+        self.assertEqual(reserve.total_supply_usdc, Decimal("1234567890123.456789"))
+        self.assertEqual(reserve.liquidity_usdc, 0)
+        self.assertTrue(reserve.paused)
+        self.assertFalse(reserve.frozen)
+        self.assertEqual((reserve.block, reserve.supply_apy_pct), (32, 3.25))
+        self.assertEqual(self.provider.get_aave_usdc_reserve(network="base"), reserve)
+        self.assertEqual(self.client.calls, [(AAVE_RESERVE_URL, {"network": "base"})])
+        with self.assertRaises(ProviderParseError):
+            self.provider.get_aave_usdc_reserve(network="ethereum")
+
+    def test_incomplete_or_wrong_market_never_becomes_a_zero(self) -> None:
+        for key, value in (("liquidity", None), ("decimals", 18), ("asset", "USDC"),
+                           ("pool", "other"), ("block", None), ("apy", "NaN"),
+                           ("paused", "false"), ("active", False)):
+            with self.subTest(key=key), self.assertRaises(ProviderError):
+                self.payload["data"] = {**self.row, key: value}
+                self.provider.get_aave_usdc_reserve(network="base")
+        self.payload["data"] = self.row
+        for key, value in (("state", "partial"), ("freshness", "unknown")):
+            with self.subTest(key=key), self.assertRaises(ProviderError):
+                self.client.routes[AAVE_RESERVE_URL] = {**self.payload, key: value}
+                self.provider.get_aave_usdc_reserve(network="base")
+
+    def test_no_extra_requests_for_existing_callers(self) -> None:
+        with self.assertRaises(ValueError):
+            self.provider.get_aave_usdc_reserve(network="unknown")
+        self.provider.get_stablecoin_lending_rates()
+        self.assertEqual(self.client.calls, [(YIELD_POOLS_URL, {})])
 
 
 if __name__ == "__main__":
