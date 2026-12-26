@@ -1109,6 +1109,21 @@ rates = defi.get_stablecoin_lending_rates()      # Ethereum, aave-v3 + compound-
 other = defi.get_stablecoin_lending_rates(projects=("aave-v3",), symbols=("USDC",), chain="Arbitrum")
 ```
 
+For a treasury review, distinguish outstanding supply from the liquidity in the
+reserve. This optional call reads [Bitpont](https://www.bitpont.com/api/v1/read/aave.reserve?network=base)
+only when requested. It sends a network name and caches each result for 60 seconds.
+
+```python
+reserve = defi.get_aave_usdc_reserve(network="base")  # or "ethereum"
+print(reserve.block, reserve.block_timestamp_ms, reserve.supply_apy_pct)
+print(reserve.liquidity_usdc, reserve.total_supply_usdc)
+```
+
+Check the block time and the paused and frozen flags before interpreting the
+snapshot. Pool liquidity does not establish how much a particular account can
+withdraw. The supply APY is already a percentage. It never enters the
+DefiLlama weighted rate.
+
 `apy_base` is the organic rate paid by borrowers; token incentives
 (`apy_reward`) are reported separately and never added. A project lists
 several pools per coin (Aave's Prime and Horizon markets): the main market is
