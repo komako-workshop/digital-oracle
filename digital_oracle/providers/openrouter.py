@@ -34,6 +34,7 @@ from ._series import percentile, utc_date_from_epoch
 from .base import ProviderError, ProviderParseError, SignalProvider
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+MULTIMODAL_PRICES_URL = "https://open.scenepond.ai/en/benchmarks/ai-video-api-pricing.json"
 
 OPENROUTER_TTL_SECONDS = 900.0
 
@@ -44,6 +45,17 @@ PRICE_CAVEAT = (
     "List prices from one aggregator: enterprise discounts, batch tiers and prompt caching "
     "are not included, and there is no history. Read the level, and compare fetches weeks apart."
 )
+
+MEDIA_PRICE_CAVEAT = (
+    "Starting list tariffs (USD per second for video, USD per image for image) from one "
+    "multimodal gateway: higher resolutions, longer clips and audio options cost more, "
+    "and there is no history."
+)
+
+_MEDIA_UNITS: dict[str, str] = {
+    "video": "second",
+    "image": "image",
+}
 
 #: OpenRouter vendor slug → (family label, model-name prefixes that belong to it).
 #: The prefix keeps side products out: ``google/gemma-*`` is not Gemini.
@@ -209,10 +221,107 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@dataclass(frozen=True)
+class MediaPrice:
+    """One video or image generator's starting list tariff, in USD per second or image."""
+
+    model_id: str
+    name: str
+    developer: str
+    category: str
+    task_type: str
+    unit: str
+    usd_per_unit: float
+    native_audio: bool = False
+
+
+@dataclass(frozen=True)
+class MediaPriceSnapshot:
+    """Starting list tariffs for asset-billed video (per second) or image (per image) models."""
+
+    as_of: str
+    category: str
+    unit: str
+    models: tuple[MediaPrice, ...]
+    caveat: str = MEDIA_PRICE_CAVEAT
+
+    @property
+    def developers(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(model.developer for model in self.models))
+
+    @property
+    def median_usd_per_unit(self) -> float | None:
+        return _median([model.usd_per_unit for model in self.models])
+
+    @property
+    def cheapest(self) -> MediaPrice | None:
+        return min(self.models, key=lambda model: model.usd_per_unit, default=None)
+
+    @property
+    def priciest(self) -> MediaPrice | None:
+        return max(self.models, key=lambda model: model.usd_per_unit, default=None)
+
+
+def _parse_media_prices(payload: Any, category: str) -> MediaPriceSnapshot:
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("liveModelTariffs"), list):
+        raise ProviderParseError("expected multimodal tariff payload.liveModelTariffs to be a list")
+    updated_at = payload.get("updatedAt")
+    if not isinstance(updated_at, str) or not updated_at.strip():
+        raise ProviderParseError("missing or invalid multimodal tariff updatedAt timestamp")
+    expected_unit = _MEDIA_UNITS[category]
+    parsed: list[MediaPrice] = []
+    for raw in payload["liveModelTariffs"]:
+        if not isinstance(raw, Mapping):
+            raise ProviderParseError("expected each multimodal tariff row to be an object")
+        if raw.get("category") != category:
+            continue
+        model_id = raw.get("modelId")
+        developer = raw.get("developer")
+        task_type = raw.get("taskType")
+        unit = raw.get("unit")
+        native_audio = raw.get("nativeAudio")
+        usd = _coerce_float(raw.get("startingUsd"))
+        if (
+            not isinstance(model_id, str)
+            or not model_id.strip()
+            or not isinstance(developer, str)
+            or not developer.strip()
+            or not isinstance(task_type, str)
+            or not task_type.strip()
+            or unit != expected_unit
+            or not isinstance(native_audio, bool)
+            or usd is None
+            or usd <= 0
+        ):
+            raise ProviderParseError(f"invalid {category} tariff row in multimodal feed")
+        name = raw.get("displayName")
+        parsed.append(
+            MediaPrice(
+                model_id=model_id.strip(),
+                name=name.strip() if isinstance(name, str) and name.strip() else model_id.strip(),
+                developer=developer.strip(),
+                category=category,
+                task_type=task_type.strip(),
+                unit=expected_unit,
+                usd_per_unit=usd,
+                native_audio=native_audio,
+            )
+        )
+    if not parsed:
+        raise ProviderError(f"no priced {category} models in multimodal tariff feed")
+    parsed.sort(key=lambda item: (item.usd_per_unit, item.model_id))
+    return MediaPriceSnapshot(
+        as_of=updated_at.strip(),
+        category=category,
+        unit=expected_unit,
+        models=tuple(parsed),
+    )
+
+
 class OpenRouterProvider(SignalProvider):
     provider_id = "openrouter"
     display_name = "OpenRouter (LLM token list prices)"
-    capabilities = ("llm_token_prices",)
+    capabilities = ("llm_token_prices", "multimodal_media_prices")
 
     def __init__(
         self,
@@ -274,3 +383,14 @@ class OpenRouterProvider(SignalProvider):
             catalog_size=catalog_size,
             priced_count=len(priced),
         )
+
+    def get_media_prices(self, *, category: str = "video") -> MediaPriceSnapshot:
+        """Read starting asset-billed video (per second) or image (per image) tariffs independently of OpenRouter."""
+        if category not in _MEDIA_UNITS:
+            raise ValueError("expected category 'video' or 'image'")
+        payload = self.cache.get_or_call(
+            ("scenepond", "multimodal_tariffs"),
+            OPENROUTER_TTL_SECONDS,
+            lambda: self.http_client.get_json(MULTIMODAL_PRICES_URL),
+        )
+        return _parse_media_prices(payload, category)

@@ -1028,6 +1028,22 @@ is a level, never a trend. Compare two fetches weeks apart. Aliases
 embedding models and image / audio generators are skipped on purpose. `as_of`
 is the fetch time.
 
+Image and video generators bill by the second or image rather than by the
+token. When you need an asset-billed rate card alongside token prices, this
+optional call reads the CC BY 4.0
+[Scenepond multimodal tariff feed](https://open.scenepond.ai/en/benchmarks/ai-video-api-pricing.json)
+only when requested and caches the payload for 15 minutes.
+
+```python
+video = tokens.get_media_prices(category="video")  # or "image"
+print(video.as_of, video.unit, video.median_usd_per_unit)
+print(video.cheapest, video.priciest)
+```
+
+`usd_per_unit` is the starting list tariff (`second` for video, `image` for
+images); higher resolutions, reference inputs and audio tiers cost more. It
+never enters `TokenPriceSnapshot`.
+
 ## GpuCloudProvider
 
 On-demand GPU rental list prices across dozens of clouds (UnitedCompute): the

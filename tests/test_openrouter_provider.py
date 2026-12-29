@@ -15,6 +15,8 @@ from digital_oracle.http import HttpClientError
 from digital_oracle.providers.base import ProviderError, ProviderParseError
 from digital_oracle.providers.openrouter import (
     FRONTIER_FAMILIES,
+    MEDIA_PRICE_CAVEAT,
+    MULTIMODAL_PRICES_URL,
     OPENROUTER_MODELS_URL,
     PRICE_CAVEAT,
     OpenRouterProvider,
@@ -199,9 +201,105 @@ class GetTokenPricesTests(unittest.TestCase):
         meta = OpenRouterProvider(RoutedClient()).describe()
         self.assertEqual(meta.provider_id, "openrouter")
         self.assertIn("llm_token_prices", meta.capabilities)
+        self.assertIn("multimodal_media_prices", meta.capabilities)
         self.assertEqual([label for label, _ in FRONTIER_FAMILIES.values()],
                          ["GPT", "Claude", "Gemini", "DeepSeek", "Llama", "Grok", "Mistral", "Qwen"])
         self.assertAlmostEqual(TokenPrice("a/b", "b", "GPT", 1.0, 5.0, None).blended_usd_per_mtok, 2.0)
+
+
+class MediaPricesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.video_low = {
+            "modelId": "meta/muse-video-2/image-to-video",
+            "displayName": "Muse Video 2",
+            "developer": "Meta",
+            "category": "video",
+            "taskType": "Image to video",
+            "unit": "second",
+            "startingUsd": 0.01,
+            "nativeAudio": False,
+        }
+        self.video_high = {
+            "modelId": "bytedance/seedance-2.6/text-to-video",
+            "displayName": "Seedance 2.6",
+            "developer": "ByteDance",
+            "category": "video",
+            "taskType": "Text to video",
+            "unit": "second",
+            "startingUsd": 0.05,
+            "nativeAudio": True,
+        }
+        self.image_row = {
+            "modelId": "google/nano-banana-3/text-to-image",
+            "displayName": "Nano Banana 3",
+            "developer": "Google",
+            "category": "image",
+            "taskType": "Text to image",
+            "unit": "image",
+            "startingUsd": 0.008,
+            "nativeAudio": False,
+        }
+        self.payload: dict[str, Any] = {
+            "updatedAt": "2026-12-29T11:24:03.017Z",
+            "liveModelTariffs": [self.video_high, self.video_low, self.image_row],
+        }
+        self.client = RoutedClient({
+            OPENROUTER_MODELS_URL: CATALOGUE,
+            MULTIMODAL_PRICES_URL: self.payload,
+        })
+        self.provider = OpenRouterProvider(self.client)
+
+    def test_video_and_image_tariffs_share_one_cached_fetch(self) -> None:
+        video = self.provider.get_media_prices(category="video")
+        image = self.provider.get_media_prices(category="image")
+        self.assertEqual(video.as_of, "2026-12-29T11:24:03.017Z")
+        self.assertEqual((video.category, video.unit), ("video", "second"))
+        self.assertEqual(video.caveat, MEDIA_PRICE_CAVEAT)
+        self.assertEqual(video.developers, ("Meta", "ByteDance"))
+        self.assertAlmostEqual(video.median_usd_per_unit or 0.0, 0.03)
+        assert video.cheapest is not None and video.priciest is not None
+        self.assertEqual(video.cheapest.model_id, "meta/muse-video-2/image-to-video")
+        self.assertEqual(video.priciest.model_id, "bytedance/seedance-2.6/text-to-video")
+        self.assertTrue(video.priciest.native_audio)
+        self.assertEqual((image.category, image.unit), ("image", "image"))
+        self.assertEqual(len(image.models), 1)
+        self.assertAlmostEqual(image.models[0].usd_per_unit, 0.008)
+        self.assertEqual(self.client.urls(), [MULTIMODAL_PRICES_URL])
+
+    def test_invalid_or_missing_tariffs_never_become_zero(self) -> None:
+        for key, value in (
+            ("startingUsd", None),
+            ("startingUsd", 0),
+            ("startingUsd", -0.01),
+            ("startingUsd", "NaN"),
+            ("unit", "clip"),
+            ("modelId", ""),
+            ("developer", None),
+            ("nativeAudio", "false"),
+        ):
+            with self.subTest(key=key, value=value), self.assertRaises(ProviderParseError):
+                provider = OpenRouterProvider(RoutedClient({
+                    MULTIMODAL_PRICES_URL: {
+                        "updatedAt": "2026-12-29T00:00:00Z",
+                        "liveModelTariffs": [{**self.video_low, key: value}],
+                    }
+                }))
+                provider.get_media_prices(category="video")
+
+        empty_video = OpenRouterProvider(RoutedClient({
+            MULTIMODAL_PRICES_URL: {
+                "updatedAt": "2026-12-29T00:00:00Z",
+                "liveModelTariffs": [self.image_row],
+            }
+        }))
+        with self.assertRaises(ProviderError):
+            empty_video.get_media_prices(category="video")
+
+    def test_no_extra_requests_for_existing_callers(self) -> None:
+        with self.assertRaises(ValueError):
+            self.provider.get_media_prices(category="audio")
+        self.provider.get_token_prices()
+        self.assertEqual(self.client.urls(), [OPENROUTER_MODELS_URL])
 
 
 if __name__ == "__main__":
